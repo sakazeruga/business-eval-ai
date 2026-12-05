@@ -18,6 +18,38 @@ import unicodedata
 
 PURPOSES = ("competitors", "why_now")
 MAX_QUERIES = 5
+MAX_PATTERNS = 3
+MAX_PATTERN_QUERIES = 3
+MAX_PROFILE = 4
+
+# 競合を探す切り口。検索語だけで探すと、知名度の高い大手ばかりが返る（実測）。
+# そこで「誰と同じ予算を奪い合うか」を先に切り口として選ばせ、切り口ごとに探す。
+# Perplexity に送る説明文はここの固定文だけで、LLM が書いた文章は送らない。
+PATTERN_TYPES = {
+    "direct": {
+        "label": "直接競合（同じ顧客・同じ規模感）",
+        "goal": "同じ顧客層の同じ課題を、同じような手段で解決している事業者。"
+                "スタートアップ・中小企業・新しいサービスを優先し、業界最大手は除くこと。",
+    },
+    "niche": {
+        "label": "特化型・地域型の競合",
+        "goal": "特定の業種・地域・顧客規模に絞って同じ課題を解決している事業者。"
+                "小規模なサービスや地域の事業者も含めること。",
+    },
+    "alternative": {
+        "label": "代替手段（別のやり方で同じ課題を解く）",
+        "goal": "同じ課題を別の手段で解決しているもの。受託・代行・コンサル、汎用ツール、"
+                "業界団体の仕組み、人手による運用など。",
+    },
+    "incumbent": {
+        "label": "大手・定番（参考）",
+        "goal": "この領域で最も知られている大手・定番の製品やサービス。",
+    },
+    "overseas": {
+        "label": "海外の先行事例",
+        "goal": "海外で同じ課題を解決しているサービス。日本に未上陸のものを含めること。",
+    },
+}
 MAX_QUERY_LEN = 40
 # 入力からこの文字数以上を連続で書き写した検索語は捨てる（固有の言い回しの持ち出しを防ぐ）
 COPY_RUN = 10
@@ -29,14 +61,27 @@ _DIGIT = re.compile(r"\d")
 
 def schema() -> dict:
     """検索計画の JSON スキーマ（OpenRouter の構造化出力で使う）"""
+    strings = {"type": "array", "items": {"type": "string"}}
     return {
         "type": "object",
         "properties": {
-            "competitors": {"type": "array", "items": {"type": "string"}},
-            "why_now": {"type": "array", "items": {"type": "string"}},
-            "private_terms": {"type": "array", "items": {"type": "string"}},
+            "profile": strings,
+            "competitor_patterns": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "type": {"type": "string", "enum": list(PATTERN_TYPES)},
+                        "queries": strings,
+                    },
+                    "required": ["type", "queries"],
+                    "additionalProperties": False,
+                },
+            },
+            "why_now": strings,
+            "private_terms": strings,
         },
-        "required": ["competitors", "why_now", "private_terms"],
+        "required": ["profile", "competitor_patterns", "why_now", "private_terms"],
         "additionalProperties": False,
     }
 
@@ -117,19 +162,52 @@ def sanitize(queries, source_text: str, private_terms) -> tuple[list[str], int]:
     return kept, dropped
 
 
-def build_plan(raw: dict, source_text: str) -> dict:
-    """LLM の検索計画を検査し、{purpose: [検索語]} と捨てた数を返す。
+def _list(v) -> list:
+    return v if isinstance(v, list) else []
 
+
+def build_plan(raw: dict, source_text: str) -> dict:
+    """LLM の検索計画を検査して返す。
+
+    返り値:
+      profile:  顧客像・規模感を表す一般語（検索の絞り込みに使う。検査済み）
+      patterns: [{"type", "label", "queries"}]（適合度の高い順、最大 MAX_PATTERNS）
+      competitors: patterns の検索語を平らにしたもの（表示・記録用）
+      why_now:  市場調査の検索語
+      dropped:  捨てた語の数
     private_terms（入力に出てくる固有名）は検査にだけ使い、外部には送らない。
     """
-    terms = raw.get("private_terms") if isinstance(raw.get("private_terms"), list) else []
-    plan: dict = {"dropped": 0}
-    for purpose in PURPOSES:
-        qs = raw.get(purpose) if isinstance(raw.get(purpose), list) else []
-        kept, dropped = sanitize(qs, source_text, terms)
-        plan[purpose] = kept
-        plan["dropped"] += dropped
-    return plan
+    terms = [t for t in _list(raw.get("private_terms")) if isinstance(t, str)]
+    dropped = 0
+
+    profile, d = sanitize(_list(raw.get("profile")), source_text, terms)
+    dropped += d + max(0, len(profile) - MAX_PROFILE)
+    profile = profile[:MAX_PROFILE]
+
+    patterns: list[dict] = []
+    seen_types: set[str] = set()
+    for p in _list(raw.get("competitor_patterns")):
+        if not isinstance(p, dict) or p.get("type") not in PATTERN_TYPES or p["type"] in seen_types:
+            continue
+        kept, d = sanitize(_list(p.get("queries")), source_text, terms)
+        dropped += d + max(0, len(kept) - MAX_PATTERN_QUERIES)
+        kept = kept[:MAX_PATTERN_QUERIES]
+        if not kept:
+            continue
+        seen_types.add(p["type"])
+        patterns.append({"type": p["type"], "label": PATTERN_TYPES[p["type"]]["label"], "queries": kept})
+    dropped += max(0, len(patterns) - MAX_PATTERNS)
+    patterns = patterns[:MAX_PATTERNS]
+
+    why_now, d = sanitize(_list(raw.get("why_now")), source_text, terms)
+    dropped += d
+    return {
+        "profile": profile,
+        "patterns": patterns,
+        "competitors": [q for p in patterns for q in p["queries"]],
+        "why_now": why_now,
+        "dropped": dropped,
+    }
 
 
 RESEARCH_INSTRUCTIONS = """あなたはリサーチャーです。与えられた検索語でWeb検索し、見つかった事実だけを報告してください。
@@ -154,8 +232,23 @@ def research_input(purpose: str, queries: list[str]) -> str:
     return f"{_RESEARCH_GOALS[purpose]}\n\n## 検索語\n{lines}"
 
 
-def sent_note(queries: list[str]) -> str:
+_PATTERN_ITEM = """最大5件挙げてください。各件について次を書くこと:
+社名・サービス名 / 誰に何を提供しているか / 対象顧客の規模・業種 / 事業者の規模（設立年・従業員数・資金調達など、分かる範囲） / 価格 / 導入実績 / 訴求している強み / 公式サイトURL / 出典URL"""
+
+
+def pattern_input(pattern_type: str, profile: list[str], queries: list[str]) -> str:
+    """競合の切り口1つ分の調査依頼。固定の説明文・検査済みの顧客像・検索語だけで組み立てる。"""
+    goal = PATTERN_TYPES[pattern_type]["goal"]
+    lines = "\n".join(f"- {q}" for q in queries)
+    prof = ""
+    if profile:
+        prof = "\n\n## 想定する顧客像・規模感（これに近いものを優先）\n" + "\n".join(f"- {p}" for p in profile)
+    return f"## 探すもの\n{goal}\n\n{_PATTERN_ITEM}{prof}\n\n## 検索語\n{lines}"
+
+
+def sent_note(queries: list[str], profile: list[str] | None = None) -> str:
     """レポートに出す「外部検索に送った語」の注記"""
-    if not queries:
+    words = list(profile or []) + list(queries or [])
+    if not words:
         return ""
-    return "\n\n**外部検索（Perplexity）に送った語**: " + " ／ ".join(f"`{q}`" for q in queries)
+    return "\n\n**外部検索（Perplexity）に送った語**: " + " ／ ".join(f"`{q}`" for q in words)

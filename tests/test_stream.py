@@ -38,8 +38,13 @@ MEMO_MARK = "TEST-RESEARCH-MEMO"
 perplexity_inputs: list[str] = []
 
 
+PROFILE = ["中小 事業者"]
+
+
 async def fake_search_plan(context):
-    return {**QUERIES, "dropped": 0}
+    return {"profile": PROFILE, "why_now": QUERIES["why_now"], "dropped": 0,
+            "competitors": QUERIES["competitors"],
+            "patterns": [{"type": "direct", "label": "直接競合", "queries": QUERIES["competitors"]}]}
 
 
 async def fake_perplexity(section_key, instructions, input_text):

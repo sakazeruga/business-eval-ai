@@ -14,7 +14,7 @@
 |---|---|---|
 | **Why Me** | 創業者適性（情報収集力・継続性・巻き込み力）の3因子乗算スコア | Claude Haiku 5.5 |
 | **Why Now** | 市場成長性 × 潜在爆発力 × 社会還元性 | Claude Haiku 5.5 + Web検索（Perplexity） |
-| **競合分析** | 主要5社の自動リサーチ＋KBF（購買決定要因）/ KSF（重要成功要因）の特定 | Claude Haiku 5.5 + Web検索（Perplexity） |
+| **競合分析** | 切り口別の多段検索で近い5社を選び、KBF（購買決定要因）/ KSF（重要成功要因）を特定 | Claude Haiku 5.5 + Web検索（Perplexity） |
 | **VRIO分析** | 持続的競争優位の4軸評価 | Claude Haiku 5.5 |
 | **マーケティング** | GTM戦略・CAC/LTV試算・チャネル蓋然性 | Claude Haiku 5.5 |
 | **オペレーション** | 実行体制・クリティカルパス・ボトルネック | GPT-6 Luna |
@@ -51,8 +51,9 @@ OpenRouter（ZDR強制）
     ├── anthropic/claude-sonnet-5.5  クロスSWOT（統合判断）
     └── openai/gpt-6-luna            オペレーション蓋然性
 Perplexity Agent API（Web検索 + claude-haiku-5-5）※ 送るのは検索語か公開URLだけ
-    ├── 競合・Why Now の事実集め（検索語のみ）
+    ├── 競合（切り口ごとに並列）・Why Now の事実集め（検索語のみ）
     └── /competitor・URL自動入力（公開URLのみ）
+PDF 自動入力: OpenRouter（ZDR）で Claude に PDF を直接読ませる（engine=native）
 ```
 
 各セクションは `asyncio.gather` で並列実行。クロスSWOTのみ全セクション結果を集約してから生成。
@@ -143,22 +144,41 @@ Perplexity の検索サービスは、API 規約の Search Addendum で ZDR の�
 （§1.2.2(iii)）。検索の入力・出力は保持され、製品改善に使われうる（§2.2）。
 そのため、事業構想の本文は Perplexity に送らない（[search_gate.py](search_gate.py)）。
 
-1. OpenRouter（ZDR）が事業構想から一般的な検索語を作る（例: `製造業 見積 自動化 クラウド`）
+1. OpenRouter（ZDR）が事業構想から一般的な検索語を作る（例: `製造業 見積 自動化 クラウド`）。
+   競合用には、顧客像・規模感（例: `個人経営の飲食店`）と、探す切り口を3つ選ばせる
 2. Python が検索語を検査し、固有名・年以外の数値・URL・入力の10文字以上の書き写しを含む語を捨てる
    （固有名の一覧は同じ呼び出しで LLM に挙げさせ、検査にだけ使う）
 3. Perplexity には検索語だけを送り、事実と出典URLを集めさせる
 4. 競合分析と Why Now の本文は、事業構想と調査結果を合わせて OpenRouter（ZDR）で書く
 
 - レポートの各セクション末尾に「外部検索（Perplexity）に送った語」を表示する
+- 顧客像も同じ検査を通してから送る（固有名・数値は捨てる）
 - 業種や製品カテゴリを表す語は検索に必要なので送る
 - `/competitor` は競合の公開URLだけを送り、自社との比較は OpenRouter で行う
 - 参照データ源と RAG の設計案は [docs/参照データ源とRAG最小設計.md](docs/参照データ源とRAG最小設計.md)
 
 ---
 
+## 競合の多段検索
+
+検索語だけで探すと、知名度の高い大手ばかりが見つかる。そこで3段で探す（[search_gate.py](search_gate.py)）。
+
+1. **切り口を決める**（OpenRouter・ZDR）: 事業構想から顧客像・規模感・価格帯を読み取り、
+   次の切り口から近い順に3つ選ぶ。直接競合 / 特化型・地域型 / 代替手段 / 大手・定番 / 海外の先行事例
+2. **切り口ごとに探す**（Perplexity）: 切り口の固定の説明文・顧客像・検索語だけを送り、並列で探す
+3. **近い順に選び直す**（OpenRouter・ZDR）: 事業構想と照らし、顧客・規模・価格の近さで5社を選ぶ。
+   大手は顧客が実際に比べる場合だけ入れ、外した候補とその理由も示す
+
+- Perplexity の同時実行は `PERPLEXITY_CONCURRENCY`（既定3）で絞る。超えると429になり、再試行で吸収する
+- 1つの切り口が失敗しても、残りの結果で続ける
+
 ## 競合分析（単体ツール）
 
-`/competitor` で、競合1社のURLから次を分析する。評価レポートとは独立して使える。
+`/competitor` には2つのモードがある。評価レポートとは独立して使える。
+
+- **アイデアから探す**: 事業の説明から、上の多段検索で近い競合を最大8件、近さ・切り口・公式URLつきで出す。
+  「詳しく分析」で、その1社の分析に進む。約30〜60秒・調査枠を1回消費
+- **URLで分析**: 競合1社のURLから次を分析する
 
 - 企業概要（誰に何を、価格・実績。確認できないものは「未確認」）
 - KBF: その企業の顧客が選んでいる理由
@@ -167,6 +187,15 @@ Perplexity の検索サービスは、API 規約の Search Addendum で ZDR の�
 
 自社の事業を入力すると、比較したうえで取るべき差別化まで出す。
 1回あたり約30秒・$0.006。利用上限は「調査」枠を消費する。
+
+## PDF からの自動入力
+
+トップ画面で、ピッチ資料や事業計画書の PDF（15MBまで）から事業構想の欄を下書きする。
+
+- OpenRouter（ZDR）経由で Claude に PDF を直接渡す（`file-parser` の `engine: native`）。
+  文字の抜き出しではないので、図・表・画像の中の文字も読む。外部のOCRや検索サービスには送らない
+- 根拠のページを「p.3」の形で欄の下に表示する。書かれていない項目は空のまま残す
+- 約5〜20秒。調査枠を1回消費する
 
 ## 利用許可の管理
 
@@ -194,7 +223,8 @@ python tests/test_limits.py   # 利用上限・入力サイズ・同時実行
 python tests/test_stream.py   # 評価ストリーミングの回帰
 python tests/test_cfaccess.py # Cloudflare Access のトークン検証
 python tests/test_assumptions.py  # 前提数値の計算・単位違いの除外・上書き
-python tests/test_search_gate.py  # 外部検索に送る語の検査（固有名・数値・書き写しの除外）
+python tests/test_search_gate.py  # 外部検索に送る語の検査（固有名・数値・書き写しの除外、切り口）
+python tests/test_discover.py     # アイデアからの競合探索・PDF自動入力
 ```
 
 ## コスト目安

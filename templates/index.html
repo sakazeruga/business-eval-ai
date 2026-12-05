@@ -322,13 +322,19 @@
       <div class="card">
         <h2>AI自動入力 <span class="af-optional">任意</span></h2>
         <p class="af-lead">
-          企業・サービスのWebページURLを入れると、公開情報を調査して下の項目を下書きします。
-          内容は必ず確認・修正してください。公開情報から判断できない項目は空のまま残ります。
+          企業・サービスのWebページURLか、ピッチ資料・事業計画書のPDFから下の項目を下書きします。
+          内容は必ず確認・修正してください。判断できない項目は空のまま残ります。
         </p>
         <div class="af-row">
           <input type="text" inputmode="url" id="af-url" class="af-input" placeholder="example.co.jp（https:// は省略可）">
           <button type="button" id="af-btn" class="af-btn">調査して下書き</button>
         </div>
+        <div class="af-row" style="margin-top:10px; align-items:center">
+          <input type="file" id="af-pdf" accept="application/pdf,.pdf" class="af-input" style="font-size:.85rem">
+          <button type="button" id="af-pdf-btn" class="af-btn">PDFから下書き</button>
+        </div>
+        <div class="af-muted" style="margin-top:6px">PDFは15MBまで。図や画像の中の文字も読みます。
+          PDFは学習・保存なし（ZDR）の経路でAIに渡し、外部の検索サービスには送りません。</div>
         <div class="af-status" id="af-status"></div>
       </div>
 
@@ -590,8 +596,9 @@
       const srcs = (info.sources || []).slice(0, 3);
       let html = 'AIが下書き（確信度: ' + (AF_CONF[info.confidence] || info.confidence) + '）';
       if (srcs.length) {
-        html += ' · 出典 ' + srcs.map((u, i) =>
-          '<a href="' + encodeURI(u) + '" target="_blank" rel="noopener">' + (i + 1) + '</a>').join(' ');
+        html += ' · 出典 ' + srcs.map((u, i) => /^https?:\/\//.test(u)
+          ? '<a href="' + encodeURI(u) + '" target="_blank" rel="noopener">' + (i + 1) + '</a>'
+          : escapeHtml(u)).join(' ');   // PDF の場合は「p.3」などページ番号
       }
       note.innerHTML = html;
     }
@@ -627,7 +634,53 @@
         const data = await res.json();
         clearInterval(tick);
         if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        applyAutofill(data, '公開情報');
+      } catch (e) {
+        clearInterval(tick);
+        statusEl.innerHTML = '<span class="af-err">自動入力に失敗しました: '
+                           + escapeHtml(String(e.message || e)) + '</span>';
+      } finally {
+        btn.disabled = false;
+        document.getElementById('submit-btn').disabled = false;
+      }
+    });
 
+    document.getElementById('af-pdf-btn').addEventListener('click', async () => {
+      const btn = document.getElementById('af-pdf-btn');
+      const statusEl = document.getElementById('af-status');
+      const file = document.getElementById('af-pdf').files[0];
+      if (!file) { statusEl.innerHTML = '<span class="af-err">PDFを選んでください</span>'; return; }
+      if (file.size > 15 * 1024 * 1024) {
+        statusEl.innerHTML = '<span class="af-err">PDFが大きすぎます（15MBまで）</span>'; return;
+      }
+      btn.disabled = true;
+      document.getElementById('submit-btn').disabled = true;
+      const t0 = Date.now();
+      const tick = setInterval(() => {
+        statusEl.textContent = 'PDFを読んでいます… ' + Math.round((Date.now() - t0) / 1000) + '秒（10〜40秒）';
+      }, 1000);
+      statusEl.textContent = 'PDFを読んでいます…';
+      try {
+        const body = new FormData();
+        body.append('file', file);
+        body.append('mode', document.querySelector('input[name="mode"]:checked').value);
+        const res = await fetch('/autofill/pdf', { method: 'POST', body });
+        const data = await res.json();
+        clearInterval(tick);
+        if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        applyAutofill(data, 'PDF');
+      } catch (e) {
+        clearInterval(tick);
+        statusEl.innerHTML = '<span class="af-err">PDFから下書きできませんでした: '
+                           + escapeHtml(String(e.message || e)) + '</span>';
+      } finally {
+        btn.disabled = false;
+        document.getElementById('submit-btn').disabled = false;
+      }
+    });
+
+    function applyAutofill(data, sourceLabel) {
+        const statusEl = document.getElementById('af-status');
         const filled = [], notFound = [];
         for (const [key, info] of Object.entries(data.fields || {})) {
           const el = document.getElementById(key);
@@ -646,22 +699,14 @@
         let html = '<strong>' + filled.length + '項目を下書きしました。</strong>'
                  + '内容と出典を確認し、必要なら修正してください。';
         if (notFound.length) {
-          html += '<div class="af-muted">公開情報では確認できなかった項目: '
+          html += '<div class="af-muted">' + sourceLabel + 'では確認できなかった項目: '
                 + escapeHtml(notFound.join('、')) + '</div>';
         }
         if (data.manual_note) {
           html += '<div class="af-muted">' + escapeHtml(data.manual_note) + '</div>';
         }
         statusEl.innerHTML = html;
-      } catch (e) {
-        clearInterval(tick);
-        statusEl.innerHTML = '<span class="af-err">自動入力に失敗しました: '
-                           + escapeHtml(String(e.message || e)) + '</span>';
-      } finally {
-        btn.disabled = false;
-        document.getElementById('submit-btn').disabled = false;
-      }
-    });
+    }
 
     function escapeHtml(s) {
       const d = document.createElement('div');

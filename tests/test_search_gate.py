@@ -67,17 +67,41 @@ check("上限件数で切る", len(kept) == G.MAX_QUERIES, kept)
 check("捨てた数を数える（固有名・非文字列・上限超過）", dropped == 3, dropped)
 
 # --- build_plan: private_terms は外に出さない ---
-raw = {"competitors": ["製造業 見積 自動化", "ミツモリAI 競合"],
+raw = {"profile": ["中小 製造業", "ミツモリAI の顧客", "従業員30名"],
+       "competitor_patterns": [
+           {"type": "direct", "queries": ["製造業 見積 自動化", "ミツモリAI 競合"]},
+           {"type": "alternative", "queries": ["見積 代行 製造業"]},
+           {"type": "direct", "queries": ["重複した切り口"]},
+           {"type": "unknown", "queries": ["未知の切り口"]},
+           {"type": "niche", "queries": ["ミツモリAI"]},
+       ],
        "why_now": ["製造業 DX 市場規模 2025"],
        "private_terms": TERMS}
 plan = G.build_plan(raw, SOURCE)
-check("目的別に検索語を残す", plan["competitors"] == ["製造業 見積 自動化"]
-      and plan["why_now"] == ["製造業 DX 市場規模 2025"], plan)
-check("捨てた数を返す", plan["dropped"] == 1, plan)
+check("切り口ごとに検索語を残す",
+      [(p["type"], p["queries"]) for p in plan["patterns"]]
+      == [("direct", ["製造業 見積 自動化"]), ("alternative", ["見積 代行 製造業"])], plan)
+check("切り口に表示名が付く", plan["patterns"][0]["label"] == G.PATTERN_TYPES["direct"]["label"], plan)
+check("検索語の一覧は切り口の語を平らにしたもの",
+      plan["competitors"] == ["製造業 見積 自動化", "見積 代行 製造業"], plan)
+check("顧客像も検査する（固有名・数値を捨てる）", plan["profile"] == ["中小 製造業"], plan)
+check("Why Now の語を残す", plan["why_now"] == ["製造業 DX 市場規模 2025"], plan)
+check("捨てた数を返す", plan["dropped"] == 4, plan)
 check("固有名の一覧は計画に含めない", "private_terms" not in plan, plan)
 
-plan = G.build_plan({"competitors": "文字列", "why_now": None}, SOURCE)
-check("壊れた形でも空で返す", plan["competitors"] == [] and plan["why_now"] == [], plan)
+many = {"competitor_patterns": [{"type": t, "queries": [f"検索語 {t}"]} for t in G.PATTERN_TYPES],
+        "profile": [], "why_now": [], "private_terms": []}
+plan = G.build_plan(many, SOURCE)
+check("切り口は上限まで", len(plan["patterns"]) == G.MAX_PATTERNS, plan)
+
+plan = G.build_plan({"competitor_patterns": "文字列", "why_now": None}, SOURCE)
+check("壊れた形でも空で返す", plan["patterns"] == [] and plan["why_now"] == [] and plan["profile"] == [], plan)
+
+body = G.pattern_input("direct", ["中小 製造業"], ["製造業 見積 自動化"])
+check("切り口の依頼に固定の説明・顧客像・検索語が入る",
+      G.PATTERN_TYPES["direct"]["goal"] in body and "中小 製造業" in body and "製造業 見積 自動化" in body, body)
+check("切り口の依頼に事業構想が入らない", all(t not in body for t in ["ミツモリ", "3時間", "5万円", "山田"]), body)
+check("注記に顧客像も出す", "`中小 製造業`" in G.sent_note(["a"], ["中小 製造業"]))
 
 # --- Perplexity に送る本文 ---
 body = G.research_input("competitors", ["製造業 見積 自動化"])
@@ -87,7 +111,7 @@ check("目的ごとに依頼内容が変わる", "市場規模" in G.research_in
 
 # --- スキーマと読み取り ---
 s = G.schema()
-check("スキーマは全項目必須・追加禁止", set(s["required"]) == {"competitors", "why_now", "private_terms"}
+check("スキーマは全項目必須・追加禁止", set(s["required"]) == {"profile", "competitor_patterns", "why_now", "private_terms"}
       and s["additionalProperties"] is False)
 payload = json.dumps(raw, ensure_ascii=False)
 check("コードフェンス付きを読む", G.parse("```json\n" + payload + "\n```")["why_now"] == raw["why_now"])

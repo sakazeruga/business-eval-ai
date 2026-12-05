@@ -4,6 +4,7 @@ OpenRouter 経由でモデルを呼び出す（Phase 2 でモデル切替が容�
 """
 
 import asyncio
+import base64
 import html
 import json
 import logging
@@ -13,7 +14,7 @@ from urllib.parse import urlparse
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, Form, Request
+from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from openai import OpenAI
@@ -26,6 +27,9 @@ import search_gate
 import store
 from prompts import (
     ASSUMPTIONS_SYSTEM,
+    DISCOVER_SCHEMA,
+    DISCOVER_SYSTEM,
+    PDF_AUTOFILL_SYSTEM,
     SEARCH_PLAN_SYSTEM,
     SYSTEM_BASE,
     build_context,
@@ -36,7 +40,9 @@ from prompts import (
     prompt_competitors,
     prompt_coo_diagnosis,
     prompt_cross_swot,
+    prompt_discover,
     prompt_marketing,
+    prompt_pdf_autofill,
     prompt_npv_exit,
     prompt_operations,
     prompt_rival,
@@ -306,6 +312,8 @@ WRITER_MODELS = {
     "why_now":       HAIKU,
     "rival_compare": HAIKU,
     "search_plan":   HAIKU,
+    "discover":      HAIKU,
+    "pdf_autofill":  HAIKU,   # PDF はモデルに直接読ませる（図や画像の中の文字も読める）
 }
 
 MODELS = {
@@ -324,7 +332,9 @@ MODELS = {
 
 MAX_TOKENS = {
     "assumptions":     4096,
-    "search_plan":     1024,
+    "search_plan":     1536,
+    "discover":        4096,
+    "pdf_autofill":    4096,
     "research":        6144,
     "competitors":     8192,
     "rival":           8192,
@@ -370,6 +380,8 @@ def get_client() -> OpenAI:
 
 
 PERPLEXITY_RETRY_WAITS = (2, 5)  # 429 のときの待ち秒数
+# 競合の切り口ごとの調査と Why Now の調査が同時に走るため、同時に送る数を絞る（429 対策）
+PERPLEXITY_SLOTS = asyncio.Semaphore(_env_int("PERPLEXITY_CONCURRENCY", 3))
 
 
 class SearchError(RuntimeError):
@@ -396,7 +408,7 @@ async def perplexity_agent(section_key: str, instructions: str, input_text: str)
 
     # 競合と Why Now の調査は同時に走るため、レート制限（429）に当たることがある（実測）。
     # 少し待って再試行する。
-    async with httpx.AsyncClient(timeout=120) as client:
+    async with PERPLEXITY_SLOTS, httpx.AsyncClient(timeout=120) as client:
         for wait in PERPLEXITY_RETRY_WAITS + (None,):
             resp = await client.post(
                 PERPLEXITY_AGENT_URL,
@@ -566,50 +578,112 @@ async def build_assumptions(context: str, mode: str) -> dict:
     return {"display": markdown, "context": assumptions.context_block(markdown)}
 
 
-async def build_search_plan(context: str) -> dict:
-    """事業構想から、外部検索に送ってよい一般的な検索語を作る（OpenRouter・ZDR）。
+async def openrouter_json(key: str, system: str, user_content, schema: dict, extra: dict | None = None) -> dict:
+    """OpenRouter（ZDR）で JSON を返させる。構造化出力が通らない経路では通常出力から読む。
 
-    返り値: {"competitors": [...], "why_now": [...], "dropped": 捨てた数}
-    失敗したら検索語は空になり、各セクションは検索なしで進む（事業構想は外に出さない）。
+    user_content は文字列か、ファイル等を含む content 配列。
     """
     client = get_client()
+    model = WRITER_MODELS[key]
 
     def _call(structured: bool) -> str:
         kwargs: dict = dict(
-            model=WRITER_MODELS["search_plan"],
-            max_tokens=MAX_TOKENS["search_plan"],
+            model=model,
+            max_tokens=MAX_TOKENS[key],
             messages=[
-                {"role": "system", "content": SEARCH_PLAN_SYSTEM},
-                {"role": "user", "content": prompt_search_plan(context)},
+                {"role": "system", "content": system},
+                {"role": "user", "content": user_content},
             ],
         )
-        extra_body: dict = {"reasoning": {"enabled": False}}
+        extra_body: dict = {"reasoning": {"enabled": False}, **(extra or {})}
         if OPENROUTER_ZDR:
             extra_body["provider"] = {"zdr": True}
         kwargs["extra_body"] = extra_body
         if structured:
             kwargs["response_format"] = {
                 "type": "json_schema",
-                "json_schema": {"name": "search_plan", "strict": True, "schema": search_gate.schema()},
+                "json_schema": {"name": key, "strict": True, "schema": schema},
             }
         r = client.chat.completions.create(**kwargs)
+        usage = getattr(r, "usage", None)
+        if usage is not None:
+            logger.info("usage section=%s model=%s in=%s out=%s structured=%s",
+                        key, model, usage.prompt_tokens, usage.completion_tokens, structured)
         return r.choices[0].message.content or ""
 
     loop = asyncio.get_event_loop()
     try:
-        try:
-            raw = await loop.run_in_executor(None, _call, True)
-        except Exception as e:
-            logger.warning("search plan structured output failed, retrying plain: %s", e)
-            raw = await loop.run_in_executor(None, _call, False)
-        plan = search_gate.build_plan(search_gate.parse(raw), context)
+        raw = await loop.run_in_executor(None, _call, True)
+    except Exception as e:
+        logger.warning("%s structured output failed, retrying plain: %s", key, e)
+        raw = await loop.run_in_executor(None, _call, False)
+    return search_gate.parse(raw)
+
+
+async def build_search_plan(context: str) -> dict:
+    """事業構想から、外部検索に送ってよい検索計画を作る（OpenRouter・ZDR）。
+
+    返り値は search_gate.build_plan を参照（顧客像・競合の切り口・Why Now の検索語）。
+    失敗したら検索語は空になり、各セクションは検索なしで進む（事業構想は外に出さない）。
+    """
+    try:
+        raw = await openrouter_json("search_plan", SEARCH_PLAN_SYSTEM,
+                                    prompt_search_plan(context), search_gate.schema())
+        plan = search_gate.build_plan(raw, context)
     except Exception:
         logger.exception("search plan failed")
-        return {"competitors": [], "why_now": [], "dropped": 0, "error": True}
+        return {"profile": [], "patterns": [], "competitors": [], "why_now": [], "dropped": 0, "error": True}
     # 送る語は監査のために記録する（捨てた語は機密の可能性があるので数だけ）
-    logger.info("search plan competitors=%s why_now=%s dropped=%s",
-                plan["competitors"], plan["why_now"], plan["dropped"])
+    logger.info("search plan profile=%s patterns=%s why_now=%s dropped=%s",
+                plan["profile"], [(p["type"], p["queries"]) for p in plan["patterns"]],
+                plan["why_now"], plan["dropped"])
     return plan
+
+
+async def research_competitors(plan: dict) -> dict:
+    """競合を切り口ごとに並行して探し、1つの調査結果にまとめる（多段検索の2段目）。
+
+    1段目（build_search_plan）で選んだ切り口それぞれについて、検査済みの顧客像と検索語だけを
+    Perplexity に送る。3段目では、事業構想を知っている OpenRouter 側が近い順に選び直す。
+    """
+    patterns = plan.get("patterns") or []
+    profile = plan.get("profile") or []
+    if not patterns:
+        return {"memo": "", "sources": {}, "queries": [], "profile": [],
+                "error": "外部に送れる検索語が作れなかったため、Web検索は行っていません。"}
+
+    async def one(p: dict):
+        try:
+            memo, sources = await perplexity_agent(
+                "research", search_gate.RESEARCH_INSTRUCTIONS,
+                search_gate.pattern_input(p["type"], profile, p["queries"]))
+            return p, memo, sources, ""
+        except Exception as e:
+            logger.exception("competitor research failed: %s", p["type"])
+            return p, "", {}, str(e)
+
+    results = await asyncio.gather(*(one(p) for p in patterns))
+    memos, sources, errors = [], {}, []
+    for p, memo, src, err in results:
+        if memo:
+            memos.append(f"### 切り口: {p['label']}\n{memo}")
+            for u, t in src.items():
+                sources.setdefault(u, t)
+        else:
+            errors.append(f"{p['label']}: {err}")
+    error = ""
+    if not memos:
+        error = "Web検索に失敗しました（" + " / ".join(errors) + "）"
+    elif errors:
+        error = "一部の切り口で検索に失敗しました（" + " / ".join(e.split(":")[0] for e in errors) + "）"
+    return {
+        "memo": "\n\n".join(memos),
+        "sources": sources,
+        "queries": plan.get("competitors") or [],
+        "profile": profile,
+        "patterns": [p["label"] for p, memo, _, _ in results if memo],
+        "error": error,
+    }
 
 
 async def research(purpose: str, queries: list[str]) -> dict:
@@ -641,8 +715,10 @@ def with_research_footer(text: str, found: dict) -> str:
     footer = ""
     if found.get("error"):
         footer += f"\n\n> ⚠️ {found['error']}"
+    if found.get("patterns"):
+        footer += "\n\n**競合を探した切り口**: " + " ／ ".join(found["patterns"])
     footer += sources_block(found.get("sources") or {})
-    footer += search_gate.sent_note(found.get("queries") or [])
+    footer += search_gate.sent_note(found.get("queries") or [], found.get("profile"))
     return text + footer
 
 
@@ -1002,7 +1078,7 @@ async def evaluate(
         # 競合分析と前提数値の確定は互いに依存しないので同時に走らせる。
         # 前提数値は競合分析より速く終わるため、評価全体の時間はほぼ伸びない。
         async def run_competitors():
-            found = await research_for("competitors")
+            found = await research_competitors(await plan_task)
             return "competitors", await fetch_competitors(idea_summary, found)
 
         async def run_assumptions():
@@ -1335,6 +1411,112 @@ async def competitor_analyze(
         logger.exception("competitor analyze failed: %s", url)
         return JSONResponse(status_code=502, content={"error": str(e)})
     return JSONResponse({"url": url, "markdown": markdown})
+
+
+MAX_IDEA_CHARS = 4000
+
+
+@app.post("/competitor/discover")
+async def competitor_discover(request: Request, idea: str = Form(...)):
+    """事業アイデアから、近い競合の候補を探す。
+
+    1. OpenRouter（ZDR）で顧客像と競合の切り口・検索語を作り、検査する
+    2. 切り口ごとに Perplexity で探す（送るのは検査済みの語だけ）
+    3. OpenRouter（ZDR）で、事業に近い順に選び直す
+    """
+    idea = idea.strip()
+    if not idea:
+        return JSONResponse(status_code=400, content={"error": "事業の説明を入力してください"})
+    if len(idea) > MAX_IDEA_CHARS:
+        return limit_json(f"事業の説明が長すぎます（{MAX_IDEA_CHARS:,}文字まで）。", 413)
+    over = await charge(request, "research")
+    if over:
+        return limit_json(over)
+
+    plan = await build_search_plan(idea)
+    found = await research_competitors(plan)
+    if not found["memo"]:
+        return JSONResponse(status_code=502, content={"error": found["error"] or "競合を見つけられませんでした"})
+    try:
+        picked = await openrouter_json("discover", DISCOVER_SYSTEM,
+                                       prompt_discover(idea, found["memo"]), DISCOVER_SCHEMA)
+    except Exception as e:
+        logger.exception("discover failed")
+        return JSONResponse(status_code=502, content={"error": f"候補の整理に失敗しました: {e}"})
+
+    candidates = []
+    for c in picked.get("candidates") or []:
+        if not isinstance(c, dict) or not c.get("name"):
+            continue
+        url = (c.get("url") or "").strip()
+        try:
+            url = normalize_url(url) if url else ""
+        except ValueError:
+            url = ""
+        candidates.append({k: str(c.get(k) or "") for k in ("name", "pattern", "offering", "fit", "fit_reason")}
+                          | {"url": url})
+    return JSONResponse({
+        "summary": picked.get("summary") or "",
+        "candidates": candidates,
+        "patterns": found.get("patterns") or [],
+        "queries": found.get("queries") or [],
+        "profile": found.get("profile") or [],
+        "sources": found.get("sources") or {},
+        "warning": found.get("error") or "",
+    })
+
+
+MAX_PDF_BYTES = 15 * 1024 * 1024
+
+
+async def autofill_from_pdf(pdf: bytes, filename: str, mode: str) -> dict:
+    """PDF（スライド・事業計画書）を読み、フォームの下書きを返す。
+
+    PDF は OpenRouter（ZDR）経由でモデルに直接渡す（engine=native）。
+    文字の抜き出しではないので、図や画像の中の文字も読める。外部の検索サービスには送らない。
+    """
+    fields = autofill_fields_for(mode)
+    focus = ("既存事業の立て直しを前提とした資料として読むこと。"
+             if mode != "startup" else "新規事業の評価を前提とした資料として読むこと。")
+    asks = "\n".join(f"- {k}: {v}" for k, v in fields.items())
+    content = [
+        {"type": "text", "text": prompt_pdf_autofill(asks, focus)},
+        {"type": "file", "file": {
+            "filename": filename or "document.pdf",
+            "file_data": "data:application/pdf;base64," + base64.b64encode(pdf).decode(),
+        }},
+    ]
+    # engine=native: PDF をそのままモデルに渡す。他の解析エンジン（外部のOCR等）には回さない
+    result = await openrouter_json(
+        "pdf_autofill", PDF_AUTOFILL_SYSTEM, content, autofill_schema(fields),
+        extra={"plugins": [{"id": "file-parser", "pdf": {"engine": "native"}}]})
+    is_startup = mode == "startup"
+    return {
+        "company_name": result.pop("company_name", ""),
+        "fields": {k: v for k, v in result.items() if k in fields and isinstance(v, dict)},
+        "labels": {k: AUTOFILL_LABELS.get(k, k) for k in fields},
+        "ask_user": AUTOFILL_ASK_USER if is_startup else {},
+        "manual_note": AUTOFILL_MANUAL_NOTE["startup" if is_startup else "coo"],
+        "source_kind": "pdf",
+    }
+
+
+@app.post("/autofill/pdf")
+async def autofill_pdf(request: Request, file: UploadFile = File(...), mode: str = Form(default="coo")):
+    """PDF からフォームの下書きを JSON で返す"""
+    pdf = await file.read(MAX_PDF_BYTES + 1)
+    if len(pdf) > MAX_PDF_BYTES:
+        return limit_json(f"PDFが大きすぎます（{MAX_PDF_BYTES // 1024 // 1024}MBまで）。", 413)
+    if not pdf.startswith(b"%PDF"):
+        return JSONResponse(status_code=400, content={"error": "PDFファイルを選んでください"})
+    over = await charge(request, "research")
+    if over:
+        return limit_json(over)
+    try:
+        return JSONResponse(await autofill_from_pdf(pdf, file.filename or "", mode))
+    except Exception as e:
+        logger.exception("pdf autofill failed")
+        return JSONResponse(status_code=502, content={"error": f"PDFを読み取れませんでした: {e}"})
 
 
 @app.post("/autofill")

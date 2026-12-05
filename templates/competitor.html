@@ -57,18 +57,52 @@
           border:2px solid var(--line); border-top-color:currentColor;
           border-radius:50%; animation:s .9s linear infinite; }
   @keyframes s { to { transform:rotate(360deg); } }
-  @media print { .card, .back, .actions, .usage-note { display:none; } .result { display:block; } }
+  .tabs { display:flex; gap:8px; margin:20px 0 -8px; flex-wrap:wrap; }
+  .tab { background:transparent; color:var(--muted); border:1px solid var(--line); padding:8px 16px; }
+  .tab.on { color:var(--text); border-color:var(--accent); background:rgba(99,102,241,.12); }
+  .tab:hover:not(:disabled) { background:rgba(99,102,241,.12); }
+  .pane { display:none; } .pane.on { display:block; }
+  .cands { display:grid; gap:10px; margin-top:12px; }
+  .cand { border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+  .cand-head { display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; }
+  .cand-name { font-weight:700; }
+  .chip { font-size:.72rem; border:1px solid var(--line); border-radius:99px; padding:1px 8px; color:var(--muted); }
+  .chip.fit-高 { border-color:#2e9e5b; color:#2e9e5b; }
+  .chip.fit-中 { border-color:#c99a2e; color:#c99a2e; }
+  .cand p { margin:6px 0 0; font-size:.88rem; }
+  .cand .why { color:var(--muted); font-size:.82rem; }
+  .cand-actions { margin-top:8px; display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .cand-actions a { font-size:.8rem; color:var(--accent); word-break:break-all; }
+  .cand-actions button { padding:6px 14px; font-size:.82rem; }
+  .meta { font-size:.78rem; color:var(--muted); margin-top:12px; line-height:1.7; }
+  @media print { .card, .back, .actions, .usage-note, .tabs { display:none; } .result { display:block; } }
 </style>
 </head>
 <body>
 <div class="wrap">
   <h1><span class="ic">🔍</span> 競合分析</h1>
-  <p class="lead">競合企業のURLを入れると、公開情報からその企業の KBF（顧客が選ぶ理由）と
+  <p class="lead">事業アイデアから近い競合を探すか、競合企業のURLから KBF（顧客が選ぶ理由）と
      KSF（それを支える能力）、弱点と攻めどころを分析します。</p>
   <a class="back" href="/">← トップへ戻る</a>
   <div class="usage-note" id="usage-note"></div>
 
-  <div class="card">
+  <div class="tabs">
+    <button class="tab on" data-pane="pane-discover">💡 アイデアから探す</button>
+    <button class="tab" data-pane="pane-url">🔗 URLで分析</button>
+  </div>
+
+  <div class="card pane on" id="pane-discover">
+    <label for="idea">あなたの事業（誰に・何を・いくらで）</label>
+    <textarea id="idea" style="min-height:110px" placeholder="例: 個人経営の居酒屋向けに、LINEで希望を集めてAIがシフトを組むサービス。月額3万円。"></textarea>
+    <div class="row" style="margin:12px 0 0"><div></div><button id="discover">競合を探す</button></div>
+    <div class="msg" id="dmsg"></div>
+    <div class="hint">顧客像と規模感から「直接競合・特化型・代替手段」などの切り口を先に決め、
+      切り口ごとに探してから、近い順に並べます。外部の検索には一般的な検索語だけを送り、
+      事業の説明そのものは送りません。</div>
+    <div id="dresult"></div>
+  </div>
+
+  <div class="card pane" id="pane-url">
     <div class="row">
       <div>
         <label for="url">競合企業のURL</label>
@@ -104,6 +138,79 @@
     $('usage-note').textContent = '本日の調査: あと ' + Math.max(0, r.limit - r.used)
       + ' 回（1日 ' + r.limit + ' 回まで）';
   }).catch(() => {});
+
+  function showPane(id) {
+    document.querySelectorAll('.tab').forEach(t => t.classList.toggle('on', t.dataset.pane === id));
+    document.querySelectorAll('.pane').forEach(p => p.classList.toggle('on', p.id === id));
+  }
+  document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => showPane(t.dataset.pane)));
+
+  $('discover').addEventListener('click', async () => {
+    const idea = $('idea').value.trim();
+    if (!idea) { $('dmsg').innerHTML = '<span class="err">事業の説明を入力してください</span>'; return; }
+    const btn = $('discover');
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spin"></span> 探索中';
+    const t0 = Date.now();
+    const tick = setInterval(() => {
+      $('dmsg').textContent = '切り口を決めて探しています… ' + Math.round((Date.now() - t0) / 1000) + '秒（40〜90秒）';
+    }, 1000);
+    $('dresult').innerHTML = '';
+    try {
+      const body = new FormData();
+      body.append('idea', idea);
+      const res = await fetch('/competitor/discover', { method: 'POST', body });
+      const data = await res.json();
+      clearInterval(tick);
+      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      renderCandidates(data);
+      $('dmsg').textContent = data.candidates.length + '件の候補が見つかりました。'
+        + '「詳しく分析」で、その1社の KBF・KSF と自社との差別化まで出します。';
+    } catch (e) {
+      clearInterval(tick);
+      $('dmsg').innerHTML = '<span class="err">探せませんでした: ' + esc(e.message || e) + '</span>';
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '競合を探す';
+    }
+  });
+
+  function renderCandidates(data) {
+    let html = '';
+    if (data.summary) html += '<p>' + esc(data.summary) + '</p>';
+    if (data.warning) html += '<p class="err">⚠️ ' + esc(data.warning) + '</p>';
+    html += '<div class="cands">';
+    data.candidates.forEach((c, i) => {
+      html += '<div class="cand"><div class="cand-head">'
+        + '<span class="cand-name">' + esc(c.name) + '</span>'
+        + '<span class="chip">' + esc(c.pattern) + '</span>'
+        + '<span class="chip fit-' + esc(c.fit) + '">近さ: ' + esc(c.fit) + '</span></div>'
+        + '<p>' + esc(c.offering) + '</p>'
+        + '<p class="why">' + esc(c.fit_reason) + '</p>'
+        + '<div class="cand-actions">';
+      if (c.url) {
+        html += '<button class="ghost" data-i="' + i + '">🔍 詳しく分析</button>'
+          + '<a href="' + encodeURI(c.url) + '" target="_blank" rel="noopener">' + esc(c.url) + '</a>';
+      } else {
+        html += '<span class="hint" style="margin:0">公式URLは確認できませんでした</span>';
+      }
+      html += '</div></div>';
+    });
+    html += '</div>';
+    const words = (data.profile || []).concat(data.queries || []);
+    html += '<div class="meta">';
+    if ((data.patterns || []).length) html += '探した切り口: ' + data.patterns.map(esc).join(' ／ ') + '<br>';
+    if (words.length) html += '外部検索（Perplexity）に送った語: ' + words.map(w => '<code>' + esc(w) + '</code>').join(' ／ ');
+    html += '</div>';
+    $('dresult').innerHTML = html;
+    $('dresult').querySelectorAll('button[data-i]').forEach(b => b.addEventListener('click', () => {
+      const c = data.candidates[Number(b.dataset.i)];
+      $('url').value = c.url;
+      if (!$('own').value.trim()) $('own').value = $('idea').value.trim();
+      showPane('pane-url');
+      $('go').click();
+    }));
+  }
 
   $('url').addEventListener('keydown', e => {
     if (e.key === 'Enter') { e.preventDefault(); $('go').click(); }
