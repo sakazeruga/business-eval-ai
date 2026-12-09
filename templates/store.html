@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>店舗の研修資料 | 事業評価AI</title>
+<style>
+  :root { --bg:#0f1115; --card:#171a21; --text:#e6e8ec; --muted:#9aa3b2;
+          --line:rgba(255,255,255,.12); --accent:#6366f1; --accent-hover:#4f46e5; }
+  @media (prefers-color-scheme: light) {
+    :root { --bg:#f5f6f8; --card:#fff; --text:#1a1d23; --muted:#666e7d; --line:rgba(0,0,0,.12); }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); line-height:1.8;
+         font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP",sans-serif; }
+  .wrap { max-width:860px; margin:0 auto; padding:26px 16px 70px; }
+  h1 { font-size:1.9rem; font-weight:700; margin:0 0 10px; line-height:1.35; }
+  h1 .ic { color:var(--accent); }
+  .lead { color:var(--text); opacity:.8; font-size:.95rem; margin:0 0 12px; }
+  .back { display:inline-block; color:var(--muted); font-size:.85rem; text-decoration:none;
+          border-bottom:1px solid var(--line); padding-bottom:1px; }
+  .back:hover { color:var(--text); border-color:var(--accent); }
+  .usage-note { font-size:.78rem; color:var(--muted); margin-top:10px; min-height:1.2em; }
+
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px;
+          padding:18px 20px; margin:20px 0; }
+  label { display:block; font-size:.82rem; color:var(--muted); margin-bottom:5px; }
+  input[type=text], textarea { width:100%; background:transparent; color:var(--text);
+    border:1px solid var(--line); border-radius:8px; padding:10px 12px;
+    font:inherit; font-size:.93rem; }
+  textarea { min-height:76px; resize:vertical; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end; margin-bottom:14px; }
+  .row > div { flex:1 1 260px; }
+  button { background:var(--accent); color:#fff; border:none; border-radius:8px;
+           padding:11px 22px; font-size:.93rem; cursor:pointer; font-family:inherit; }
+  button:hover:not(:disabled) { background:var(--accent-hover); }
+  button:disabled { opacity:.5; cursor:default; }
+  .msg { font-size:.86rem; margin-top:12px; min-height:1.3em; }
+  .err { color:#e05252; }
+  .hint { font-size:.8rem; color:var(--muted); margin-top:10px; }
+
+  .result { display:none; }
+  .result.on { display:block; }
+  .result h3 { font-size:1rem; margin:1.6rem 0 .7rem; padding-bottom:.4rem;
+               border-bottom:1px solid var(--line); }
+  .result h3:first-child { margin-top:0; }
+  .result table { width:100%; border-collapse:collapse; margin:.8rem 0; font-size:.86rem; }
+  .result th, .result td { border:1px solid var(--line); padding:.5rem .65rem;
+                           text-align:left; vertical-align:top; }
+  .result th { background:rgba(127,127,127,.1); font-weight:600; }
+  .result a { color:var(--accent); word-break:break-all; }
+  .result ul { padding-left:1.3em; }
+  .actions { display:flex; gap:10px; flex-wrap:wrap; margin-top:18px; }
+  .ghost { background:transparent; color:var(--text); border:1px solid var(--line); }
+  .ghost:hover:not(:disabled) { background:transparent; border-color:var(--accent); }
+  .spin { display:inline-block; width:14px; height:14px; vertical-align:-2px;
+          border:2px solid var(--line); border-top-color:currentColor;
+          border-radius:50%; animation:s .9s linear infinite; }
+  @keyframes s { to { transform:rotate(360deg); } }
+  .tabs { display:flex; gap:8px; margin:20px 0 -8px; flex-wrap:wrap; }
+  .tab { background:transparent; color:var(--muted); border:1px solid var(--line); padding:8px 16px; }
+  .tab.on { color:var(--text); border-color:var(--accent); background:rgba(99,102,241,.12); }
+  .tab:hover:not(:disabled) { background:rgba(99,102,241,.12); }
+  .pane { display:none; } .pane.on { display:block; }
+  .cands { display:grid; gap:10px; margin-top:12px; }
+  .cand { border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+  .cand-head { display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; }
+  .cand-name { font-weight:700; }
+  .chip { font-size:.72rem; border:1px solid var(--line); border-radius:99px; padding:1px 8px; color:var(--muted); }
+  .chip.fit-高 { border-color:#2e9e5b; color:#2e9e5b; }
+  .chip.fit-中 { border-color:#c99a2e; color:#c99a2e; }
+  .cand p { margin:6px 0 0; font-size:.88rem; }
+  .cand .why { color:var(--muted); font-size:.82rem; }
+  .cand-actions { margin-top:8px; display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .cand-actions a { font-size:.8rem; color:var(--accent); word-break:break-all; }
+  .cand-actions button { padding:6px 14px; font-size:.82rem; }
+  .meta { font-size:.78rem; color:var(--muted); margin-top:12px; line-height:1.7; }
+  @media print { .card, .back, .actions, .usage-note, .tabs { display:none; } .result { display:block; } }
+  input[type=file] { color:var(--muted); font-size:.85rem; }
+  .steps { font-size:.85rem; color:var(--muted); margin:8px 0 0; padding-left:1.3em; }
+  .steps li { margin:2px 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1><span class="ic">🍽️</span> 店舗の研修資料</h1>
+  <p class="lead">お店の公開情報とオーナーの資料から、新人スタッフ向けの研修資料を作ります。
+     そのまま Studion に貼ると、研修ダンジョンになります。</p>
+  <a class="back" href="/">← トップへ戻る</a>
+  <div class="usage-note" id="usage-note"></div>
+
+  <div class="card">
+    <div class="row">
+      <div><label for="store-name">店名（必須）</label>
+        <input type="text" id="store-name" maxlength="60" placeholder="例: 炭火焼鳥 とりまる"></div>
+      <div><label for="area">エリア</label>
+        <input type="text" id="area" maxlength="40" placeholder="例: 渋谷区道玄坂 / 渋谷駅"></div>
+    </div>
+    <div style="margin-bottom:14px">
+      <label for="urls">公式サイト・公式SNSのURL（3件まで。改行かスペースで区切る）</label>
+      <textarea id="urls" style="min-height:60px" placeholder="example-izakaya.jp&#10;instagram.com/example_izakaya"></textarea>
+    </div>
+    <div style="margin-bottom:14px">
+      <label for="notes">オーナーからのメモ（任意）: 接客ルール、お客様の声、クレーム事例など</label>
+      <textarea id="notes" maxlength="4000" placeholder="例: お通しは330円で必ず説明する。ラストオーダーは閉店30分前。「焼き鳥が出てくるのが遅い」という声が多い。"></textarea>
+    </div>
+    <div style="margin-bottom:14px">
+      <label for="pdf">オーナー提供の資料（任意・PDF 15MBまで）: メニュー表、マニュアルなど</label>
+      <input type="file" id="pdf" accept="application/pdf,.pdf">
+    </div>
+    <div class="row" style="margin:0"><div></div><button id="go">研修資料を作る</button></div>
+    <div class="msg" id="msg"></div>
+    <div class="hint">外部の検索（Perplexity）に送るのは、店名・エリア・URL だけです。
+      オーナーのメモと PDF は、学習・保存されない経路で AI に読ませるだけで、検索には使いません。
+      口コミサイトのレビューは使いません。アレルゲンなど確認できない項目は「要確認」になります。</div>
+  </div>
+
+  <div class="result card" id="result"></div>
+  <div class="actions" id="actions" style="display:none">
+    <button id="copy-md">📋 Studion に貼る用にコピー</button>
+    <button class="ghost" id="save-md">⬇ Markdownで保存</button>
+    <button class="ghost" onclick="window.print()">📄 PDFで保存</button>
+    <button class="ghost" id="to-competitor">🔍 この店の競合を探す</button>
+  </div>
+  <div class="card" id="studion-howto" style="display:none">
+    <strong>Studion で研修ダンジョンにする</strong>
+    <ol class="steps">
+      <li>「📋 Studion に貼る用にコピー」を押す</li>
+      <li>Studion でダンジョンを新しく作り、「文章を貼り付け」に貼る</li>
+      <li>「8. 確認問題」がそのまま問題の素材になります。「9. オーナーに確認すること」は、オーナーに確かめてから直してください</li>
+    </ol>
+  </div>
+  <div class="meta" id="meta"></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<script>
+  const $ = id => document.getElementById(id);
+  let lastMarkdown = '';
+  let lastName = '';
+
+  fetch('/usage').then(r => r.json()).then(d => {
+    const r = d.usage && d.usage.research;
+    if (!r || r.limit === null) return;
+    $('usage-note').textContent = '本日の調査: あと ' + Math.max(0, r.limit - r.used)
+      + ' 回（1日 ' + r.limit + ' 回まで）';
+  }).catch(() => {});
+
+  $('go').addEventListener('click', async () => {
+    const name = $('store-name').value.trim();
+    if (!name) { $('msg').innerHTML = '<span class="err">店名を入力してください</span>'; return; }
+    const f = $('pdf').files[0];
+    if (f && f.size > 15 * 1024 * 1024) { $('msg').innerHTML = '<span class="err">PDFは15MBまでです</span>'; return; }
+    const btn = $('go');
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spin"></span> 作成中';
+    const t0 = Date.now();
+    const tick = setInterval(() => {
+      $('msg').textContent = 'お店の情報を調べて、研修資料にまとめています… '
+        + Math.round((Date.now() - t0) / 1000) + '秒（1〜2分）';
+    }, 1000);
+    try {
+      const body = new FormData();
+      body.append('store_name', name);
+      body.append('area', $('area').value.trim());
+      body.append('urls', $('urls').value.trim());
+      body.append('notes', $('notes').value.trim());
+      if (f) body.append('file', f);
+      const res = await fetch('/store/training', { method: 'POST', body });
+      const data = await res.json();
+      clearInterval(tick);
+      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      lastMarkdown = data.markdown;
+      lastName = name;
+      $('result').innerHTML = (data.warning ? '<p class="err">⚠️ ' + esc(data.warning) + '</p>' : '')
+        + marked.parse(data.markdown);
+      $('result').classList.add('on');
+      $('actions').style.display = 'flex';
+      $('studion-howto').style.display = 'block';
+      const s = data.sent || {};
+      $('meta').innerHTML = '外部検索（Perplexity）に送った内容: '
+        + [s.store_name, s.area].concat(s.urls || []).filter(Boolean).map(w => '<code>' + esc(w) + '</code>').join(' ／ ');
+      $('msg').textContent = '研修資料ができました。';
+      $('result').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (e) {
+      clearInterval(tick);
+      $('msg').innerHTML = '<span class="err">作れませんでした: ' + esc(e.message || e) + '</span>';
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '研修資料を作る';
+    }
+  });
+
+  $('save-md').addEventListener('click', () => {
+    const d = new Date();
+    const stamp = d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0');
+    const fname = '研修資料_' + (lastName || 'store').replace(/[\\/:*?"<>|\s]+/g, '_') + '_' + stamp + '.md';
+    const blob = new Blob(['\ufeff' + lastMarkdown], { type: 'text/markdown; charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(a.href);
+    const b = $('save-md');
+    b.textContent = '✅ 保存しました';
+    setTimeout(() => b.textContent = '⬇ Markdownで保存', 2200);
+  });
+
+  $('copy-md').addEventListener('click', () => {
+    navigator.clipboard.writeText(lastMarkdown).then(() => {
+      const b = $('copy-md');
+      b.textContent = '✅ コピーしました。Studion の「文章を貼り付け」へ';
+      setTimeout(() => b.textContent = '📋 Studion に貼る用にコピー', 3000);
+    });
+  });
+
+  // 競合探しには店の説明を渡す（URL には載せず、このタブの sessionStorage で受け渡す）
+  $('to-competitor').addEventListener('click', () => {
+    const basics = (lastMarkdown.split('## 4.')[0] || '').slice(0, 1500);
+    const idea = 'エリア: ' + ($('area').value.trim() || '未指定') + '\n' + basics;
+    try { sessionStorage.setItem('competitor_idea', idea); } catch (e) {}
+    location.href = '/competitor';
+  });
+
+  function esc(s) {
+    const d = document.createElement('div');
+    d.textContent = String(s);
+    return d.innerHTML;
+  }
+</script>
+</body>
+</html>

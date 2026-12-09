@@ -52,7 +52,8 @@ OpenRouter（ZDR強制）
     └── openai/gpt-6-luna            オペレーション蓋然性
 Perplexity Agent API（Web検索 + claude-haiku-5-5）※ 送るのは検索語か公開URLだけ
     ├── 競合（切り口ごとに並列）・Why Now の事実集め（検索語のみ）
-    └── /competitor・URL自動入力（公開URLのみ）
+    ├── /competitor・URL自動入力（公開URLのみ）
+    └── /store 店舗の公開情報（店名・エリア・公式URLのみ）
 PDF 自動入力: OpenRouter（ZDR）で Claude に PDF を直接読ませる（engine=native）
 ```
 
@@ -155,6 +156,7 @@ Perplexity の検索サービスは、API 規約の Search Addendum で ZDR の�
 - 顧客像も同じ検査を通してから送る（固有名・数値は捨てる）
 - 業種や製品カテゴリを表す語は検索に必要なので送る
 - `/competitor` は競合の公開URLだけを送り、自社との比較は OpenRouter で行う
+- `/store` は公開されている店名・エリア・公式URLだけを送る。オーナーのメモと PDF は送らない
 - 参照データ源と RAG の設計案は [docs/参照データ源とRAG最小設計.md](docs/参照データ源とRAG最小設計.md)
 
 ---
@@ -197,6 +199,24 @@ Perplexity の検索サービスは、API 規約の Search Addendum で ZDR の�
 - 根拠のページを「p.3」の形で欄の下に表示する。書かれていない項目は空のまま残す
 - 約5〜20秒。調査枠を1回消費する
 
+## 店舗の研修資料（Studion 連携）
+
+`/store` で、飲食店などの店舗について新人スタッフ向けの研修資料を Markdown で作る。
+Studion の「文章を貼り付け」に貼ると、研修ダンジョンの素材になる。
+
+1. **公開情報を集める**（Perplexity）: 店名・エリア・公式URL（3件まで）だけを送る。
+   口コミサイトのレビューは集めない
+2. **研修資料を書く**（OpenRouter・ZDR）: 調査結果・オーナーのメモ（接客ルール・お客様の声）・
+   オーナー資料の PDF（メニュー表など。図や画像の文字も読む）から、次の9節を書く。
+   お店の基本 / アクセス / こだわりと歴史 / メニュー / おすすめの伝え方 / よくある質問 /
+   接客で気をつけること / 確認問題10問 / オーナーに確認すること
+
+- アレルゲン・食材など安全に関わる項目は、情報に無ければ「要確認」にする
+- 公開情報とオーナー資料が食い違うときはオーナー資料を優先し、食い違いは「オーナーに確認すること」に出す
+- 調査に失敗しても、メモか PDF があればそれだけで作る
+- 「この店の競合を探す」で `/competitor` に店の概要を渡せる（URL には載せない）
+- 約40秒・約1円。調査枠を1回消費する
+
 ## 利用許可の管理
 
 Cloudflare Access は「本人か」を確認するだけなので、ポリシーを緩めると誰でも入れる。
@@ -225,6 +245,7 @@ python tests/test_cfaccess.py # Cloudflare Access のトークン検証
 python tests/test_assumptions.py  # 前提数値の計算・単位違いの除外・上書き
 python tests/test_search_gate.py  # 外部検索に送る語の検査（固有名・数値・書き写しの除外、切り口）
 python tests/test_discover.py     # アイデアからの競合探索・PDF自動入力
+python tests/test_store.py        # 店舗の研修資料
 ```
 
 ## コスト目安

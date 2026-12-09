@@ -31,10 +31,14 @@ from prompts import (
     DISCOVER_SYSTEM,
     PDF_AUTOFILL_SYSTEM,
     SEARCH_PLAN_SYSTEM,
+    STORE_RESEARCH_INSTRUCTIONS,
+    STORE_TRAINING_SYSTEM,
     SYSTEM_BASE,
     build_context,
     prompt_assumptions,
     prompt_search_plan,
+    prompt_store_training,
+    store_research_input,
     prompt_rival_compare,
     prompt_cashflow,
     prompt_competitors,
@@ -304,6 +308,7 @@ CHAT_MODEL = HAIKU
 SEARCH_MODELS = {
     "research": "anthropic/claude-haiku-5-5",  # 検索語だけを受け取り、事実と出典を集める
     "rival":    "anthropic/claude-haiku-5-5",  # 公開URLだけを受け取る
+    "store":    "anthropic/claude-haiku-5-5",  # 公開されている店名・エリア・公式URLだけを受け取る
 }
 
 # 調査結果をもとに評価本文を書くモデル（OpenRouter・ZDR）。MODELS は表示用の名前を含むため別に持つ。
@@ -314,6 +319,7 @@ WRITER_MODELS = {
     "search_plan":   HAIKU,
     "discover":      HAIKU,
     "pdf_autofill":  HAIKU,   # PDF はモデルに直接読ませる（図や画像の中の文字も読める）
+    "store_training": HAIKU,  # 店舗の研修資料（オーナー資料の PDF もここだけに渡す）
 }
 
 MODELS = {
@@ -335,6 +341,8 @@ MAX_TOKENS = {
     "search_plan":     1536,
     "discover":        4096,
     "pdf_autofill":    4096,
+    "store":           6144,
+    "store_training":  12000,
     "research":        6144,
     "competitors":     8192,
     "rival":           8192,
@@ -1517,6 +1525,136 @@ async def autofill_pdf(request: Request, file: UploadFile = File(...), mode: str
     except Exception as e:
         logger.exception("pdf autofill failed")
         return JSONResponse(status_code=502, content={"error": f"PDFを読み取れませんでした: {e}"})
+
+
+STORE_MAX_NAME = 60
+STORE_MAX_AREA = 40
+STORE_MAX_URLS = 3
+STORE_MAX_NOTES = 4000
+PDF_PLUGIN = {"plugins": [{"id": "file-parser", "pdf": {"engine": "native"}}]}
+
+
+def pdf_part(pdf: bytes, filename: str) -> dict:
+    return {"type": "file", "file": {
+        "filename": filename or "document.pdf",
+        "file_data": "data:application/pdf;base64," + base64.b64encode(pdf).decode(),
+    }}
+
+
+async def openrouter_text(key: str, system: str, user_content) -> str:
+    """OpenRouter（ZDR）で Markdown を書かせる。PDF を含む content 配列も受け付ける"""
+    client = get_client()
+    model = WRITER_MODELS[key]
+    has_file = isinstance(user_content, list) and any(
+        isinstance(p, dict) and p.get("type") == "file" for p in user_content)
+
+    def _call() -> str:
+        extra_body: dict = {"reasoning": {"enabled": False}, **(PDF_PLUGIN if has_file else {})}
+        if OPENROUTER_ZDR:
+            extra_body["provider"] = {"zdr": True}
+        r = client.chat.completions.create(
+            model=model, max_tokens=MAX_TOKENS[key],
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": user_content}],
+            extra_body=extra_body)
+        usage = getattr(r, "usage", None)
+        if usage is not None:
+            logger.info("usage section=%s model=%s in=%s out=%s finish=%s", key, model,
+                        usage.prompt_tokens, usage.completion_tokens, r.choices[0].finish_reason)
+        return r.choices[0].message.content or ""
+
+    text = await asyncio.get_event_loop().run_in_executor(None, _call)
+    if not text.strip():
+        raise RuntimeError("空の応答が返されました")
+    return text
+
+
+def _one_line(s: str) -> str:
+    return " ".join((s or "").split())
+
+
+@app.get("/store", response_class=HTMLResponse)
+async def store_page(request: Request):
+    """飲食店などの店舗について、スタッフ研修資料（Studion の研修ダンジョン用）を作る画面"""
+    return templates.TemplateResponse(request, "store.html")
+
+
+@app.post("/store/training")
+async def store_training(
+    request: Request,
+    store_name: str = Form(...),
+    area: str = Form(default=""),
+    urls: str = Form(default=""),
+    notes: str = Form(default=""),
+    file: UploadFile | None = File(default=None),
+):
+    """店舗の公開情報とオーナー資料から、スタッフ研修資料を Markdown で作る。
+
+    1. Perplexity に店名・エリア・公式URLだけを送り、公開情報を集める（口コミは集めない）
+    2. OpenRouter（ZDR）で、調査結果・オーナーのメモ・オーナー資料のPDFから研修資料を書く
+       （オーナーのメモと PDF は外部の検索サービスには送らない）
+    """
+    store_name, area = _one_line(store_name), _one_line(area)
+    if not store_name:
+        return JSONResponse(status_code=400, content={"error": "店名を入力してください"})
+    if len(store_name) > STORE_MAX_NAME or len(area) > STORE_MAX_AREA:
+        return JSONResponse(status_code=400, content={
+            "error": f"店名は{STORE_MAX_NAME}文字、エリアは{STORE_MAX_AREA}文字までにしてください"})
+    if "@" in store_name or "@" in area:
+        return JSONResponse(status_code=400, content={"error": "店名・エリアにメールアドレスは入れないでください"})
+    if len(notes) > STORE_MAX_NOTES:
+        return limit_json(f"オーナーのメモが長すぎます（{STORE_MAX_NOTES:,}文字まで）。", 413)
+    url_list: list[str] = []
+    for raw in urls.split():
+        try:
+            u = normalize_url(raw)
+        except ValueError as e:
+            return JSONResponse(status_code=400, content={"error": f"URLが正しくありません（{raw}）: {e}"})
+        if u not in url_list:
+            url_list.append(u)
+    if len(url_list) > STORE_MAX_URLS:
+        return JSONResponse(status_code=400, content={"error": f"URLは{STORE_MAX_URLS}件までにしてください"})
+
+    pdf = b""
+    if file is not None and file.filename:
+        pdf = await file.read(MAX_PDF_BYTES + 1)
+        if len(pdf) > MAX_PDF_BYTES:
+            return limit_json(f"PDFが大きすぎます（{MAX_PDF_BYTES // 1024 // 1024}MBまで）。", 413)
+        if pdf and not pdf.startswith(b"%PDF"):
+            return JSONResponse(status_code=400, content={"error": "PDFファイルを選んでください"})
+
+    over = await charge(request, "research")
+    if over:
+        return limit_json(over)
+
+    warning = ""
+    sources: dict = {}
+    try:
+        memo, sources = await perplexity_agent(
+            "store", STORE_RESEARCH_INSTRUCTIONS, store_research_input(store_name, area, url_list))
+    except Exception as e:
+        logger.exception("store research failed")
+        memo = ""
+        warning = f"公開情報の調査に失敗しました（{e}）。オーナーのメモと資料だけで作っています。"
+        if not pdf and not notes.strip():
+            return JSONResponse(status_code=502, content={"error": warning.split("。")[0]})
+    logger.info("store research name=%s area=%s urls=%s pdf=%s notes=%s",
+                store_name, area, url_list, bool(pdf), bool(notes.strip()))
+
+    prompt = prompt_store_training(store_name, memo, notes, bool(pdf))
+    content = [{"type": "text", "text": prompt}, pdf_part(pdf, file.filename)] if pdf else prompt
+    try:
+        markdown = await openrouter_text("store_training", STORE_TRAINING_SYSTEM, content)
+    except Exception as e:
+        logger.exception("store training failed")
+        return JSONResponse(status_code=502, content={"error": f"研修資料の作成に失敗しました: {e}"})
+    if sources:
+        markdown += "\n\n## 出典（公開情報）\n" + "\n".join(f"- [{t}]({u})" for u, t in sources.items())
+    return JSONResponse({
+        "markdown": markdown,
+        "sources": sources,
+        "sent": {"store_name": store_name, "area": area, "urls": url_list},
+        "warning": warning,
+    })
 
 
 @app.post("/autofill")

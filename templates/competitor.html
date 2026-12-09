@@ -139,6 +139,11 @@
       + ' 回（1日 ' + r.limit + ' 回まで）';
   }).catch(() => {});
 
+  try {
+    const handed = sessionStorage.getItem('competitor_idea');
+    if (handed) { $('idea').value = handed; sessionStorage.removeItem('competitor_idea'); }
+  } catch (e) {}
+
   function showPane(id) {
     document.querySelectorAll('.tab').forEach(t => t.classList.toggle('on', t.dataset.pane === id));
     document.querySelectorAll('.pane').forEach(p => p.classList.toggle('on', p.id === id));
