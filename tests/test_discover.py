@@ -67,7 +67,7 @@ async def fake_json(key, system, user_content, schema, extra=None):
 
 M.build_search_plan = fake_search_plan
 M.perplexity_agent = fake_perplexity
-M.openrouter_json = fake_json
+M.llm_json = fake_json
 c = TestClient(M.app)
 H = {"cf-access-authenticated-user-email": "t@x.com"}
 
@@ -117,11 +117,10 @@ r = c.post("/autofill/pdf", data={"mode": "coo"}, files={"file": ("pitch.pdf", p
 d = r.json()
 check("pdf: 200", r.status_code == 200, r.text[:300])
 call = json_calls[-1] if json_calls else {}
-check("pdf: PDF をそのままモデルに渡す（engine=native）",
-      call.get("extra") == {"plugins": [{"id": "file-parser", "pdf": {"engine": "native"}}]}, call.get("extra"))
-files = [p for p in call.get("content", []) if isinstance(p, dict) and p.get("type") == "file"]
-check("pdf: base64 の data URL で添付する",
-      files and files[0]["file"]["file_data"].startswith("data:application/pdf;base64,"), files)
+files = [p for p in call.get("content", []) if isinstance(p, dict) and p.get("type") == "document"]
+check("pdf: PDF をそのまま document ブロックで渡す",
+      files and files[0]["source"]["media_type"] == "application/pdf"
+      and files[0]["source"]["data"] == M.base64.b64encode(pdf).decode(), files)
 check("pdf: スキーマ外の項目は返さない", "unexpected" not in d.get("fields", {}), d.get("fields"))
 check("pdf: 会社名を返す", d.get("company_name") == "シフトくん", d)
 check("pdf: COO モードは Why Me 項目を求めない", "full_commit_members" not in d.get("labels", {}), d.get("labels"))

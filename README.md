@@ -17,7 +17,7 @@
 | **競合分析** | 切り口別の多段検索で近い5社を選び、KBF（購買決定要因）/ KSF（重要成功要因）を特定 | Claude Haiku 5.5 + Web検索（Perplexity） |
 | **VRIO分析** | 持続的競争優位の4軸評価 | Claude Haiku 5.5 |
 | **マーケティング** | GTM戦略・CAC/LTV試算・チャネル蓋然性 | Claude Haiku 5.5 |
-| **オペレーション** | 実行体制・クリティカルパス・ボトルネック | GPT-6 Luna |
+| **オペレーション** | 実行体制・クリティカルパス・ボトルネック | Claude Haiku 5.5 |
 | **キャッシュフロー** | CF循環構造・資金調達計画との整合性 | Claude Haiku 5.5 |
 | **NPV / EXIT** | 財務仮定の自動生成 → DCF / EXIT事業価値算出 | Claude Haiku 5.5 |
 | **クロスSWOT** | SO/ST/WO/WT戦略＋優先3手 | Claude Sonnet 5.5 |
@@ -46,15 +46,14 @@ Why Me スコア = F1(情報収集力) × F2(継続性・公的能力) × F3(巻
 ```
 FastAPI + Jinja2 (SSR)
     ↓
-OpenRouter（ZDR強制）
-    ├── anthropic/claude-haiku-5.5   Why Me / VRIO / マーケ / CF / NPV・EXIT / 競合 / Why Now の本文
-    ├── anthropic/claude-sonnet-5.5  クロスSWOT（統合判断）
-    └── openai/gpt-6-luna            オペレーション蓋然性
+Anthropic API（直接接続。OpenRouter は使わない）
+    ├── claude-haiku-5-5    Why Me / VRIO / マーケ / オペレーション / CF / NPV・EXIT / 競合 / Why Now の本文
+    └── claude-sonnet-5-5   クロスSWOT（統合判断）
 Perplexity Agent API（Web検索 + claude-haiku-5-5）※ 送るのは検索語か公開URLだけ
     ├── 競合（切り口ごとに並列）・Why Now の事実集め（検索語のみ）
     ├── /competitor・URL自動入力（公開URLのみ）
     └── /store 店舗の公開情報（店名・エリア・公式URLのみ）
-PDF 自動入力: OpenRouter（ZDR）で Claude に PDF を直接読ませる（engine=native）
+PDF 自動入力・/store: Claude に PDF を document ブロックで直接読ませる
 ```
 
 各セクションは `asyncio.gather` で並列実行。クロスSWOTのみ全セクション結果を集約してから生成。
@@ -66,7 +65,8 @@ PDF 自動入力: OpenRouter（ZDR）で Claude に PDF を直接読ませる（
 ### 前提
 
 - Python 3.11+
-- [OpenRouter](https://openrouter.ai) アカウント（API キー）
+- [Anthropic](https://console.anthropic.com) の API キー
+- [Perplexity](https://www.perplexity.ai/settings/api) の API キー（Web検索）
 
 ### インストール
 
@@ -81,7 +81,8 @@ pip install -r requirements.txt
 `.env` ファイルをプロジェクトルートに作成:
 
 ```env
-OPENROUTER_API_KEY=sk-or-xxxxxxxxxxxxxxxx
+ANTHROPIC_API_KEY=sk-ant-xxxxxxxxxxxxxxxx
+PERPLEXITY_API_KEY=pplx-xxxxxxxxxxxxxxxx
 ```
 
 ### 起動
@@ -145,17 +146,17 @@ Perplexity の検索サービスは、API 規約の Search Addendum で ZDR の�
 （§1.2.2(iii)）。検索の入力・出力は保持され、製品改善に使われうる（§2.2）。
 そのため、事業構想の本文は Perplexity に送らない（[search_gate.py](search_gate.py)）。
 
-1. OpenRouter（ZDR）が事業構想から一般的な検索語を作る（例: `製造業 見積 自動化 クラウド`）。
+1. Claude が事業構想から一般的な検索語を作る（例: `製造業 見積 自動化 クラウド`）。
    競合用には、顧客像・規模感（例: `個人経営の飲食店`）と、探す切り口を3つ選ばせる
 2. Python が検索語を検査し、固有名・年以外の数値・URL・入力の10文字以上の書き写しを含む語を捨てる
    （固有名の一覧は同じ呼び出しで LLM に挙げさせ、検査にだけ使う）
 3. Perplexity には検索語だけを送り、事実と出典URLを集めさせる
-4. 競合分析と Why Now の本文は、事業構想と調査結果を合わせて OpenRouter（ZDR）で書く
+4. 競合分析と Why Now の本文は、事業構想と調査結果を合わせて Claude で書く
 
 - レポートの各セクション末尾に「外部検索（Perplexity）に送った語」を表示する
 - 顧客像も同じ検査を通してから送る（固有名・数値は捨てる）
 - 業種や製品カテゴリを表す語は検索に必要なので送る
-- `/competitor` は競合の公開URLだけを送り、自社との比較は OpenRouter で行う
+- `/competitor` は競合の公開URLだけを送り、自社との比較は Claude で行う
 - `/store` は公開されている店名・エリア・公式URLだけを送る。オーナーのメモと PDF は送らない
 - 参照データ源と RAG の設計案は [docs/参照データ源とRAG最小設計.md](docs/参照データ源とRAG最小設計.md)
 
@@ -165,10 +166,10 @@ Perplexity の検索サービスは、API 規約の Search Addendum で ZDR の�
 
 検索語だけで探すと、知名度の高い大手ばかりが見つかる。そこで3段で探す（[search_gate.py](search_gate.py)）。
 
-1. **切り口を決める**（OpenRouter・ZDR）: 事業構想から顧客像・規模感・価格帯を読み取り、
+1. **切り口を決める**（Claude）: 事業構想から顧客像・規模感・価格帯を読み取り、
    次の切り口から近い順に3つ選ぶ。直接競合 / 特化型・地域型 / 代替手段 / 大手・定番 / 海外の先行事例
 2. **切り口ごとに探す**（Perplexity）: 切り口の固定の説明文・顧客像・検索語だけを送り、並列で探す
-3. **近い順に選び直す**（OpenRouter・ZDR）: 事業構想と照らし、顧客・規模・価格の近さで5社を選ぶ。
+3. **近い順に選び直す**（Claude）: 事業構想と照らし、顧客・規模・価格の近さで5社を選ぶ。
    大手は顧客が実際に比べる場合だけ入れ、外した候補とその理由も示す
 
 - Perplexity の同時実行は `PERPLEXITY_CONCURRENCY`（既定3）で絞る。超えると429になり、再試行で吸収する
@@ -194,7 +195,7 @@ Perplexity の検索サービスは、API 規約の Search Addendum で ZDR の�
 
 トップ画面で、ピッチ資料や事業計画書の PDF（15MBまで）から事業構想の欄を下書きする。
 
-- OpenRouter（ZDR）経由で Claude に PDF を直接渡す（`file-parser` の `engine: native`）。
+- Claude に PDF を document ブロックで直接渡す。
   文字の抜き出しではないので、図・表・画像の中の文字も読む。外部のOCRや検索サービスには送らない
 - 根拠のページを「p.3」の形で欄の下に表示する。書かれていない項目は空のまま残す
 - 約5〜20秒。調査枠を1回消費する
@@ -206,7 +207,7 @@ Studion の「文章を貼り付け」に貼ると、研修ダンジョンの素
 
 1. **公開情報を集める**（Perplexity）: 店名・エリア・公式URL（3件まで）だけを送る。
    口コミサイトのレビューは集めない
-2. **研修資料を書く**（OpenRouter・ZDR）: 調査結果・オーナーのメモ（接客ルール・お客様の声）・
+2. **研修資料を書く**（Claude）: 調査結果・オーナーのメモ（接客ルール・お客様の声）・
    オーナー資料の PDF（メニュー表など。図や画像の文字も読む）から、次の9節を書く。
    お店の基本 / アクセス / こだわりと歴史 / メニュー / おすすめの伝え方 / よくある質問 /
    接客で気をつけること / 確認問題10問 / オーナーに確認すること
@@ -246,6 +247,7 @@ python tests/test_assumptions.py  # 前提数値の計算・単位違いの除�
 python tests/test_search_gate.py  # 外部検索に送る語の検査（固有名・数値・書き写しの除外、切り口）
 python tests/test_discover.py     # アイデアからの競合探索・PDF自動入力
 python tests/test_store.py        # 店舗の研修資料
+python tests/test_claude.py       # Anthropic API の呼び出し方（推論・構造化出力・キャッシュ）
 ```
 
 ## コスト目安
@@ -255,8 +257,9 @@ python tests/test_store.py        # 店舗の研修資料
 | 全セクション実行 | 約 $0.06（約 9 円） |
 | うちクロスSWOT（Sonnet 5.5） | 約 $0.05（全体の約 8 割） |
 
-> Haiku 5.5 / Luna は推論を無効化（`reasoning.enabled=false`）。既定のままだと推論トークンが毎回変動し、`max_tokens` を食い潰して本文が切れる。Sonnet 5.5 は推論を無効化できないため `effort: medium`。
-> 要件: 学習利用なし（OpenRouter は `provider.zdr=true`。Perplexity には検索語と公開URLだけを送る）／非中華モデルのみ。
+> Haiku 5.5 は推論させない（`thinking` を渡さない）。推論トークンが毎回変動し、`max_tokens` を食い潰して本文が切れるため。クロスSWOT（Sonnet 5.5）だけ `thinking: adaptive` + `effort: medium`。
+> レポートへの追加質問（/chat）はレポート全文をプロンプトキャッシュに載せ、2問目以降の入力料金を抑える。
+> 要件: 学習利用なし（Anthropic API は既定で学習に使わない。Perplexity には検索語と公開URLだけを送る）／非中華モデルのみ。
 
 ---
 

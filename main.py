@@ -1,6 +1,6 @@
 """
 事業評価AIサービス - FastAPI メインアプリケーション
-OpenRouter 経由でモデルを呼び出す（Phase 2 でモデル切替が容易）
+Anthropic API に直接つないで Claude を呼び出す（検索は Perplexity）
 """
 
 import asyncio
@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
-from openai import OpenAI
+from anthropic import AsyncAnthropic
 from starlette.middleware.base import BaseHTTPMiddleware
 
 import access
@@ -152,7 +152,7 @@ if REQUIRE_CF_ACCESS:
 #
 # 注意: 集計はプロセス内メモリで持つ。Fly のマシンは2台構成で、停止・再起動・
 # デプロイで消えるため、実効上限は設定値の最大2倍程度になり得る。
-# 厳密にするなら共有ストアが必要。最終的な歯止めは OpenRouter / Perplexity の
+# 厳密にするなら共有ストアが必要。最終的な歯止めは Anthropic / Perplexity の
 # 前払い残高（使い切れば止まる）。
 JST = timezone(timedelta(hours=9))
 
@@ -291,12 +291,11 @@ def limit_page(message: str, status: int = 429) -> HTMLResponse:
 # ============================================================
 # モデル設定
 #   - 検索が必要なセクション（SEARCH_MODELS）は Perplexity Agent API 経由
-#   - それ以外は OpenRouter 経由（ZDR 強制）
+#   - それ以外は Anthropic API に直接つなぐ（OpenRouter は使わない）
 #   - 要件: 学習利用なし / 非中華モデル
 # ============================================================
-HAIKU = "anthropic/claude-haiku-5.5"
-SONNET = "anthropic/claude-sonnet-5.5"
-LUNA = "openai/gpt-6-luna"
+HAIKU = "claude-haiku-5-5"
+SONNET = "claude-sonnet-5-5"
 
 # レポートへの追加質問用。1問ごとにレポート全文（約15kトークン）を送るため、
 # 単価の低い Haiku を既定にする（Sonnet にすると1問あたり約20倍）。
@@ -311,7 +310,7 @@ SEARCH_MODELS = {
     "store":    "anthropic/claude-haiku-5-5",  # 公開されている店名・エリア・公式URLだけを受け取る
 }
 
-# 調査結果をもとに評価本文を書くモデル（OpenRouter・ZDR）。MODELS は表示用の名前を含むため別に持つ。
+# 調査結果をもとに評価本文を書くモデル（Anthropic API）。MODELS は表示用の名前を含むため別に持つ。
 WRITER_MODELS = {
     "competitors":   HAIKU,
     "why_now":       HAIKU,
@@ -333,7 +332,7 @@ MODELS = {
     "cross_swot":      SONNET,    # 統合判断のみ上位モデル
     "coo_diagnosis":   HAIKU,
     "why_now":         "claude-haiku-5.5 + Web検索（Perplexity・検索語のみ送信）",
-    "operations":      LUNA,     # 多段業務フロー系ベンチで Haiku より優位
+    "operations":      HAIKU,
 }
 
 MAX_TOKENS = {
@@ -353,21 +352,17 @@ MAX_TOKENS = {
 }
 DEFAULT_MAX_TOKENS = 4096
 
-# 推論（thinking）設定。Haiku 5.5 は既定で推論が走り、量が毎回変わって max_tokens を食い潰す
-# （実測: 推論 0〜4096 tokens、財務CFが本文空のまま打ち切られた）。定型出力のセクションは無効化する。
-# Sonnet 5.5 は推論を無効化できない（400）ため effort で調整する。
-DEFAULT_REASONING = {"enabled": False}
-REASONING = {
-    "cross_swot": {"effort": "medium"},
+# 推論（thinking）設定。推論は量が毎回変わって max_tokens を食い潰すため
+# （実測: 推論 0〜4096 tokens、財務CFが本文空のまま打ち切られた）、定型出力のセクションでは使わない。
+# 統合判断（cross_swot）だけ推論させ、effort で量を抑える。
+THINKING = {
+    "cross_swot": {"thinking": {"type": "adaptive"}, "output_config": {"effort": "medium"}},
 }
 
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+# 明示する。環境変数 ANTHROPIC_BASE_URL（開発ツールが設定することがある）に引きずられないようにする。
+ANTHROPIC_BASE_URL = os.getenv("BIZEVAL_ANTHROPIC_BASE_URL", "https://api.anthropic.com")
 PERPLEXITY_AGENT_URL = "https://api.perplexity.ai/v1/agent"
 APP_TITLE = "Business Evaluation AI"
-
-# OpenRouter 側で Zero Data Retention エンドポイントのみに限定する。
-# 対応エンドポイントが無いモデルでリクエストが失敗する場合は OPENROUTER_ZDR=false で切り分ける。
-OPENROUTER_ZDR = os.getenv("OPENROUTER_ZDR", "true").lower() == "true"
 
 SEARCH_INSTRUCTIONS_SUFFIX = (
     "\n\nWeb検索ツールで最新の公開データを確認し、"
@@ -376,15 +371,51 @@ SEARCH_INSTRUCTIONS_SUFFIX = (
 
 
 
-def get_client() -> OpenAI:
-    api_key = os.getenv("OPENROUTER_API_KEY")
-    if not api_key:
-        raise ValueError("OPENROUTER_API_KEY が設定されていません")
-    return OpenAI(
-        base_url=OPENROUTER_BASE_URL,
-        api_key=api_key,
-        default_headers={"X-Title": APP_TITLE},
-    )
+_client: AsyncAnthropic | None = None
+
+
+def get_client() -> AsyncAnthropic:
+    global _client
+    if _client is None:
+        api_key = os.getenv("ANTHROPIC_API_KEY")
+        if not api_key:
+            raise ValueError("ANTHROPIC_API_KEY が設定されていません")
+        _client = AsyncAnthropic(api_key=api_key, base_url=ANTHROPIC_BASE_URL, timeout=300)
+    return _client
+
+
+class EmptyResponse(RuntimeError):
+    """本文が空のまま返ってきた"""
+
+
+async def claude(key: str, model: str, system: str, messages: list, max_tokens: int,
+                 schema: dict | None = None) -> str:
+    """Claude を1回呼び、本文を返す。schema を渡すと JSON に限定する（構造化出力）。"""
+    kwargs: dict = dict(model=model, max_tokens=max_tokens, system=system, messages=messages,
+                        **THINKING.get(key, {}))
+    if schema is not None:
+        kwargs.setdefault("output_config", {})
+        kwargs["output_config"] = {**kwargs["output_config"],
+                                   "format": {"type": "json_schema", "schema": schema}}
+    r = await get_client().messages.create(**kwargs)
+    text = "".join(b.text for b in r.content if getattr(b, "type", "") == "text")
+    logger.info("usage section=%s model=%s in=%s out=%s cache_read=%s stop=%s structured=%s",
+                key, model, r.usage.input_tokens, r.usage.output_tokens,
+                getattr(r.usage, "cache_read_input_tokens", None), r.stop_reason, schema is not None)
+    if not text.strip():
+        raise EmptyResponse(f"空の応答が返されました（stop_reason: {r.stop_reason}）")
+    return text
+
+
+async def claude_json(key: str, system: str, user_content, schema: dict, model: str | None = None) -> str:
+    """JSON で答えさせ、生の文字列を返す。構造化出力が通らないときは通常出力で取り直す。"""
+    model = model or WRITER_MODELS.get(key) or MODELS.get(key, HAIKU)
+    messages = [{"role": "user", "content": user_content}]
+    try:
+        return await claude(key, model, system, messages, MAX_TOKENS[key], schema=schema)
+    except Exception as e:
+        logger.warning("%s structured output failed, retrying plain: %s", key, e)
+        return await claude(key, model, system, messages, MAX_TOKENS[key])
 
 
 PERPLEXITY_RETRY_WAITS = (2, 5)  # 429 のときの待ち秒数
@@ -489,46 +520,18 @@ async def call_search_section(prompt_text: str, section_key: str) -> str:
 
 
 async def call_section(prompt_text: str, section_key: str) -> str:
-    """単一セクションを評価する（非同期）。rival だけ Perplexity、他は OpenRouter（ZDR）経由"""
+    """単一セクションを評価する（非同期）。rival だけ Perplexity、他は Claude"""
     if section_key in SEARCH_MODELS:
         return await call_search_section(prompt_text, section_key)
 
-    client = get_client()
     model = WRITER_MODELS.get(section_key) or MODELS.get(section_key, HAIKU)
     max_tokens = MAX_TOKENS.get(section_key, DEFAULT_MAX_TOKENS)
-
-    def _sync_call() -> str:
-        messages = [
-            {"role": "system", "content": SYSTEM_BASE},
-            {"role": "user", "content": prompt_text},
-        ]
-
-        kwargs: dict = dict(model=model, max_tokens=max_tokens, messages=messages)
-        extra_body: dict = {"reasoning": REASONING.get(section_key, DEFAULT_REASONING)}
-        if OPENROUTER_ZDR:
-            extra_body["provider"] = {"zdr": True}
-        kwargs["extra_body"] = extra_body
-
-        response = client.chat.completions.create(**kwargs)
-        content = response.choices[0].message.content
-
-        usage = getattr(response, "usage", None)
-        if usage is not None:
-            logger.info(
-                "usage section=%s model=%s in=%s out=%s finish=%s",
-                section_key, model, usage.prompt_tokens, usage.completion_tokens,
-                getattr(response.choices[0], "finish_reason", None),
-            )
-
+    try:
+        return await claude(section_key, model, SYSTEM_BASE,
+                            [{"role": "user", "content": prompt_text}], max_tokens)
+    except EmptyResponse as e:
         # 空応答を無音で通すのではなくエラーとして表面化
-        if not content:
-            finish = getattr(response.choices[0], "finish_reason", "unknown")
-            return f"⚠️ [{model}] 空の応答が返されました（finish_reason: {finish}）\nモデルIDまたはアカウント残高を確認してください。"
-
-        return content
-
-    loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(None, _sync_call)
+        return f"⚠️ [{model}] {e}\nモデルIDまたはアカウント残高を確認してください。"
 
 
 async def build_assumptions(context: str, mode: str) -> dict:
@@ -537,42 +540,9 @@ async def build_assumptions(context: str, mode: str) -> dict:
     返り値: {"display": レポート表示用Markdown, "context": 後続セクションへ渡す文脈}
     失敗しても評価全体は止めない（context が空なら、各セクションは従来どおり推定する）。
     """
-    client = get_client()
     prompt = prompt_assumptions(context, mode, assumptions.field_lines())
-
-    def _call(structured: bool) -> str:
-        kwargs: dict = dict(
-            model=MODELS["assumptions"],
-            max_tokens=MAX_TOKENS["assumptions"],
-            messages=[
-                {"role": "system", "content": ASSUMPTIONS_SYSTEM},
-                {"role": "user", "content": prompt},
-            ],
-        )
-        extra_body: dict = {"reasoning": {"enabled": False}}
-        if OPENROUTER_ZDR:
-            extra_body["provider"] = {"zdr": True}
-        kwargs["extra_body"] = extra_body
-        if structured:
-            kwargs["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {"name": "assumptions", "strict": True, "schema": assumptions.schema()},
-            }
-        r = client.chat.completions.create(**kwargs)
-        usage = getattr(r, "usage", None)
-        if usage is not None:
-            logger.info("usage section=assumptions model=%s in=%s out=%s structured=%s",
-                        MODELS["assumptions"], usage.prompt_tokens, usage.completion_tokens, structured)
-        return r.choices[0].message.content or ""
-
-    loop = asyncio.get_event_loop()
     try:
-        try:
-            raw = await loop.run_in_executor(None, _call, True)
-        except Exception as e:
-            # 構造化出力に対応しない経路に回った場合は、通常出力から JSON を読む
-            logger.warning("assumptions structured output failed, retrying plain: %s", e)
-            raw = await loop.run_in_executor(None, _call, False)
+        raw = await claude_json("assumptions", ASSUMPTIONS_SYSTEM, prompt, assumptions.schema())
         values = assumptions.reconcile(assumptions.normalize(assumptions.parse(raw)))
     except Exception as e:
         logger.exception("assumptions failed")
@@ -586,56 +556,19 @@ async def build_assumptions(context: str, mode: str) -> dict:
     return {"display": markdown, "context": assumptions.context_block(markdown)}
 
 
-async def openrouter_json(key: str, system: str, user_content, schema: dict, extra: dict | None = None) -> dict:
-    """OpenRouter（ZDR）で JSON を返させる。構造化出力が通らない経路では通常出力から読む。
-
-    user_content は文字列か、ファイル等を含む content 配列。
-    """
-    client = get_client()
-    model = WRITER_MODELS[key]
-
-    def _call(structured: bool) -> str:
-        kwargs: dict = dict(
-            model=model,
-            max_tokens=MAX_TOKENS[key],
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user_content},
-            ],
-        )
-        extra_body: dict = {"reasoning": {"enabled": False}, **(extra or {})}
-        if OPENROUTER_ZDR:
-            extra_body["provider"] = {"zdr": True}
-        kwargs["extra_body"] = extra_body
-        if structured:
-            kwargs["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {"name": key, "strict": True, "schema": schema},
-            }
-        r = client.chat.completions.create(**kwargs)
-        usage = getattr(r, "usage", None)
-        if usage is not None:
-            logger.info("usage section=%s model=%s in=%s out=%s structured=%s",
-                        key, model, usage.prompt_tokens, usage.completion_tokens, structured)
-        return r.choices[0].message.content or ""
-
-    loop = asyncio.get_event_loop()
-    try:
-        raw = await loop.run_in_executor(None, _call, True)
-    except Exception as e:
-        logger.warning("%s structured output failed, retrying plain: %s", key, e)
-        raw = await loop.run_in_executor(None, _call, False)
-    return search_gate.parse(raw)
+async def llm_json(key: str, system: str, user_content, schema: dict) -> dict:
+    """Claude に JSON を返させて読む。user_content は文字列か、PDF 等を含む content 配列。"""
+    return search_gate.parse(await claude_json(key, system, user_content, schema))
 
 
 async def build_search_plan(context: str) -> dict:
-    """事業構想から、外部検索に送ってよい検索計画を作る（OpenRouter・ZDR）。
+    """事業構想から、外部検索に送ってよい検索計画を作る（Claude）。
 
     返り値は search_gate.build_plan を参照（顧客像・競合の切り口・Why Now の検索語）。
     失敗したら検索語は空になり、各セクションは検索なしで進む（事業構想は外に出さない）。
     """
     try:
-        raw = await openrouter_json("search_plan", SEARCH_PLAN_SYSTEM,
+        raw = await llm_json("search_plan", SEARCH_PLAN_SYSTEM,
                                     prompt_search_plan(context), search_gate.schema())
         plan = search_gate.build_plan(raw, context)
     except Exception:
@@ -652,7 +585,7 @@ async def research_competitors(plan: dict) -> dict:
     """競合を切り口ごとに並行して探し、1つの調査結果にまとめる（多段検索の2段目）。
 
     1段目（build_search_plan）で選んだ切り口それぞれについて、検査済みの顧客像と検索語だけを
-    Perplexity に送る。3段目では、事業構想を知っている OpenRouter 側が近い順に選び直す。
+    Perplexity に送る。3段目では、事業構想を知っている Claude 側が近い順に選び直す。
     """
     patterns = plan.get("patterns") or []
     profile = plan.get("profile") or []
@@ -1071,7 +1004,7 @@ async def evaluate(
         head, _, tail = page.partition(STREAM_SENTINEL)
         yield head
 
-        # 外部検索には事業構想を送らない。まず検索語だけを作り（OpenRouter・ZDR）、
+        # 外部検索には事業構想を送らない。まず検索語だけを作り（Claude）、
         # 競合と Why Now の調査を同時に走らせる。Why Now の調査は他セクションの裏で進む。
         plan_task = asyncio.create_task(build_search_plan(context))
 
@@ -1177,25 +1110,9 @@ def intake_user_prompt(mode: str, research: str, qa: list) -> str:
 
 async def intake_assess(mode: str, research: str, qa: list) -> dict:
     """不足を判定し、次の質問または充足判定を返す"""
-    client = get_client()
-
-    def _call() -> str:
-        kwargs = dict(
-            model=HAIKU,
-            max_tokens=2048,
-            messages=[
-                {"role": "system", "content": INTAKE_SYSTEM},
-                {"role": "user", "content": intake_user_prompt(mode, research, qa)},
-            ],
-            extra_body={"reasoning": {"enabled": False}},
-        )
-        if OPENROUTER_ZDR:
-            kwargs["extra_body"]["provider"] = {"zdr": True}
-        r = client.chat.completions.create(**kwargs)
-        return r.choices[0].message.content or ""
-
-    loop = asyncio.get_event_loop()
-    raw = (await loop.run_in_executor(None, _call)).strip()
+    raw = (await claude("intake", HAIKU, INTAKE_SYSTEM,
+                        [{"role": "user", "content": intake_user_prompt(mode, research, qa)}],
+                        2048)).strip()
     # ```json ... ``` で囲まれて返ることがある
     if raw.startswith("```"):
         raw = raw.split("```")[1] if "```" in raw[3:] else raw.strip("`")
@@ -1340,9 +1257,10 @@ async def report_chat(
     except json.JSONDecodeError:
         past = []
 
+    # レポート全文は毎回同じなのでキャッシュする（2問目以降の入力料金が約1/10になる）
     messages = [
-        {"role": "system", "content": REPORT_CHAT_SYSTEM},
-        {"role": "user", "content": f"## 評価レポート全文\n{report}"},
+        {"role": "user", "content": [{"type": "text", "text": f"## 評価レポート全文\n{report}",
+                                      "cache_control": {"type": "ephemeral"}}]},
         {"role": "assistant", "content": "レポートを読みました。質問をどうぞ。"},
     ]
     for turn in past:
@@ -1351,24 +1269,10 @@ async def report_chat(
             messages.append({"role": role, "content": turn["content"]})
     messages.append({"role": "user", "content": question})
 
-    client = get_client()
-
-    def _call() -> str:
-        kwargs = dict(
-            model=CHAT_MODEL, max_tokens=3072, messages=messages,
-            extra_body={"reasoning": {"enabled": False}},
-        )
-        if OPENROUTER_ZDR:
-            kwargs["extra_body"]["provider"] = {"zdr": True}
-        r = client.chat.completions.create(**kwargs)
-        usage = getattr(r, "usage", None)
-        if usage is not None:
-            logger.info("chat in=%s out=%s", usage.prompt_tokens, usage.completion_tokens)
-        return r.choices[0].message.content or ""
-
     try:
-        loop = asyncio.get_event_loop()
-        answer = await loop.run_in_executor(None, _call)
+        answer = await claude("chat", CHAT_MODEL, REPORT_CHAT_SYSTEM, messages, 3072)
+    except EmptyResponse:
+        answer = ""
     except Exception as e:
         logger.exception("report_chat failed")
         return JSONResponse(status_code=502, content={"error": str(e)})
@@ -1410,7 +1314,7 @@ async def competitor_analyze(
     if over:
         return limit_json(over)
     try:
-        # Perplexity には公開URLだけを送る。自社の説明は外部検索に出さず、比較は OpenRouter（ZDR）で行う
+        # Perplexity には公開URLだけを送る。自社の説明は外部検索に出さず、比較は Claudeで行う
         markdown = await call_section(prompt_rival(url), "rival")
         if own_business.strip() and not markdown.startswith("⚠️"):
             markdown += "\n\n" + await call_section(
@@ -1428,9 +1332,9 @@ MAX_IDEA_CHARS = 4000
 async def competitor_discover(request: Request, idea: str = Form(...)):
     """事業アイデアから、近い競合の候補を探す。
 
-    1. OpenRouter（ZDR）で顧客像と競合の切り口・検索語を作り、検査する
+    1. Claudeで顧客像と競合の切り口・検索語を作り、検査する
     2. 切り口ごとに Perplexity で探す（送るのは検査済みの語だけ）
-    3. OpenRouter（ZDR）で、事業に近い順に選び直す
+    3. Claudeで、事業に近い順に選び直す
     """
     idea = idea.strip()
     if not idea:
@@ -1446,7 +1350,7 @@ async def competitor_discover(request: Request, idea: str = Form(...)):
     if not found["memo"]:
         return JSONResponse(status_code=502, content={"error": found["error"] or "競合を見つけられませんでした"})
     try:
-        picked = await openrouter_json("discover", DISCOVER_SYSTEM,
+        picked = await llm_json("discover", DISCOVER_SYSTEM,
                                        prompt_discover(idea, found["memo"]), DISCOVER_SCHEMA)
     except Exception as e:
         logger.exception("discover failed")
@@ -1480,7 +1384,7 @@ MAX_PDF_BYTES = 15 * 1024 * 1024
 async def autofill_from_pdf(pdf: bytes, filename: str, mode: str) -> dict:
     """PDF（スライド・事業計画書）を読み、フォームの下書きを返す。
 
-    PDF は OpenRouter（ZDR）経由でモデルに直接渡す（engine=native）。
+    PDF は Claude に直接渡す。
     文字の抜き出しではないので、図や画像の中の文字も読める。外部の検索サービスには送らない。
     """
     fields = autofill_fields_for(mode)
@@ -1489,15 +1393,9 @@ async def autofill_from_pdf(pdf: bytes, filename: str, mode: str) -> dict:
     asks = "\n".join(f"- {k}: {v}" for k, v in fields.items())
     content = [
         {"type": "text", "text": prompt_pdf_autofill(asks, focus)},
-        {"type": "file", "file": {
-            "filename": filename or "document.pdf",
-            "file_data": "data:application/pdf;base64," + base64.b64encode(pdf).decode(),
-        }},
+        pdf_part(pdf, filename),
     ]
-    # engine=native: PDF をそのままモデルに渡す。他の解析エンジン（外部のOCR等）には回さない
-    result = await openrouter_json(
-        "pdf_autofill", PDF_AUTOFILL_SYSTEM, content, autofill_schema(fields),
-        extra={"plugins": [{"id": "file-parser", "pdf": {"engine": "native"}}]})
+    result = await llm_json("pdf_autofill", PDF_AUTOFILL_SYSTEM, content, autofill_schema(fields))
     is_startup = mode == "startup"
     return {
         "company_name": result.pop("company_name", ""),
@@ -1531,41 +1429,19 @@ STORE_MAX_NAME = 60
 STORE_MAX_AREA = 40
 STORE_MAX_URLS = 3
 STORE_MAX_NOTES = 4000
-PDF_PLUGIN = {"plugins": [{"id": "file-parser", "pdf": {"engine": "native"}}]}
 
 
-def pdf_part(pdf: bytes, filename: str) -> dict:
-    return {"type": "file", "file": {
-        "filename": filename or "document.pdf",
-        "file_data": "data:application/pdf;base64," + base64.b64encode(pdf).decode(),
-    }}
+def pdf_part(pdf: bytes, filename: str = "") -> dict:
+    """PDF を Claude の document ブロックにする（図や画像の中の文字も読める）"""
+    return {"type": "document", "title": filename or "document.pdf",
+            "source": {"type": "base64", "media_type": "application/pdf",
+                       "data": base64.b64encode(pdf).decode()}}
 
 
-async def openrouter_text(key: str, system: str, user_content) -> str:
-    """OpenRouter（ZDR）で Markdown を書かせる。PDF を含む content 配列も受け付ける"""
-    client = get_client()
-    model = WRITER_MODELS[key]
-    has_file = isinstance(user_content, list) and any(
-        isinstance(p, dict) and p.get("type") == "file" for p in user_content)
-
-    def _call() -> str:
-        extra_body: dict = {"reasoning": {"enabled": False}, **(PDF_PLUGIN if has_file else {})}
-        if OPENROUTER_ZDR:
-            extra_body["provider"] = {"zdr": True}
-        r = client.chat.completions.create(
-            model=model, max_tokens=MAX_TOKENS[key],
-            messages=[{"role": "system", "content": system}, {"role": "user", "content": user_content}],
-            extra_body=extra_body)
-        usage = getattr(r, "usage", None)
-        if usage is not None:
-            logger.info("usage section=%s model=%s in=%s out=%s finish=%s", key, model,
-                        usage.prompt_tokens, usage.completion_tokens, r.choices[0].finish_reason)
-        return r.choices[0].message.content or ""
-
-    text = await asyncio.get_event_loop().run_in_executor(None, _call)
-    if not text.strip():
-        raise RuntimeError("空の応答が返されました")
-    return text
+async def llm_text(key: str, system: str, user_content) -> str:
+    """Claude に Markdown を書かせる。PDF を含む content 配列も受け付ける"""
+    return await claude(key, WRITER_MODELS[key], system,
+                        [{"role": "user", "content": user_content}], MAX_TOKENS[key])
 
 
 def _one_line(s: str) -> str:
@@ -1590,7 +1466,7 @@ async def store_training(
     """店舗の公開情報とオーナー資料から、スタッフ研修資料を Markdown で作る。
 
     1. Perplexity に店名・エリア・公式URLだけを送り、公開情報を集める（口コミは集めない）
-    2. OpenRouter（ZDR）で、調査結果・オーナーのメモ・オーナー資料のPDFから研修資料を書く
+    2. Claudeで、調査結果・オーナーのメモ・オーナー資料のPDFから研修資料を書く
        （オーナーのメモと PDF は外部の検索サービスには送らない）
     """
     store_name, area = _one_line(store_name), _one_line(area)
@@ -1643,7 +1519,7 @@ async def store_training(
     prompt = prompt_store_training(store_name, memo, notes, bool(pdf))
     content = [{"type": "text", "text": prompt}, pdf_part(pdf, file.filename)] if pdf else prompt
     try:
-        markdown = await openrouter_text("store_training", STORE_TRAINING_SYSTEM, content)
+        markdown = await llm_text("store_training", STORE_TRAINING_SYSTEM, content)
     except Exception as e:
         logger.exception("store training failed")
         return JSONResponse(status_code=502, content={"error": f"研修資料の作成に失敗しました: {e}"})

@@ -44,7 +44,7 @@ async def fake_text(key, system, content):
 
 
 M.perplexity_agent = fake_perplexity
-M.openrouter_text = fake_text
+M.llm_text = fake_text
 c = TestClient(M.app)
 H = {"cf-access-authenticated-user-email": "t@x.com"}
 BASE = {"store_name": "炭火焼鳥 とりまる", "area": "渋谷", "urls": "tori.example.jp", "notes": NOTES}
@@ -72,8 +72,10 @@ pdf = b"%PDF-1.4\n%menu\n"
 r = c.post("/store/training", data=BASE, files={"file": ("menu.pdf", pdf, "application/pdf")}, headers=H)
 check("PDF付き: 200", r.status_code == 200, r.text[:300])
 content = written[-1]["content"]
-files = [p for p in content if isinstance(p, dict) and p.get("type") == "file"] if isinstance(content, list) else []
-check("PDF付き: base64 で添付する", files and files[0]["file"]["file_data"].startswith("data:application/pdf;base64,"))
+files = [p for p in content if isinstance(p, dict) and p.get("type") == "document"] if isinstance(content, list) else []
+check("PDF付き: base64 の document ブロックで添付する",
+      files and files[0]["source"] == {"type": "base64", "media_type": "application/pdf",
+                                       "data": M.base64.b64encode(pdf).decode()}, files)
 check("PDF付き: Perplexity には PDF を送らない", sent and "menu" not in sent[-1]["input"])
 
 # 調査が失敗しても、メモか PDF があれば作る
