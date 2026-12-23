@@ -1,0 +1,47 @@
+# 本番（Fly.io）へのデプロイ。自動では動かさず、手動で起動したときだけ動く。
+# 起動: GitHub の Actions → "Fly Deploy" → Run workflow（または gh workflow run fly-deploy.yml）
+# 必要な設定: リポジトリの Secrets に FLY_API_TOKEN（Fly のデプロイ用トークン）
+name: Fly Deploy
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: fly-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt
+      - name: テスト（外部APIは呼ばない）
+        run: |
+          for t in tests/test_*.py; do
+            echo "== $t"
+            python "$t"
+          done
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - run: flyctl deploy --remote-only
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      - name: 起動の確認
+        run: |
+          for i in 1 2 3 4 5 6; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' https://business-eval-ai.fly.dev/health) && [ "$code" = 200 ] && { echo "health 200"; exit 0; }
+            sleep 10
+          done
+          echo "health check failed: $code"; exit 1

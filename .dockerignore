@@ -1,0 +1,16 @@
+# 秘密情報はイメージに入れない（本番のキーは Fly の secrets で渡す）
+.env
+.env.*
+!.env.example
+
+# 開発用のファイル
+.git
+.github
+.claude
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+tests/
+docs/

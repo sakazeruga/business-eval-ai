@@ -250,6 +250,15 @@ python tests/test_store.py        # 店舗の研修資料
 python tests/test_claude.py       # Anthropic API の呼び出し方（推論・構造化出力・キャッシュ）
 ```
 
+## デプロイ（Fly.io）
+
+GitHub Actions の「Fly Deploy」を手動で起動してデプロイする（[.github/workflows/fly-deploy.yml](.github/workflows/fly-deploy.yml)）。
+テストが通ったときだけデプロイし、最後に `/health` を確かめる。PC で `flyctl` にログインする必要はない。
+
+- リポジトリの Secrets に `FLY_API_TOKEN`（Fly のデプロイ用トークン）を登録しておく
+- 本番の API キー（`ANTHROPIC_API_KEY`・`PERPLEXITY_API_KEY` など）は Fly の secrets に置く。`.env` は使わない
+- `.env` はイメージに入れない（[.dockerignore](.dockerignore)）
+
 ## コスト目安
 
 | 構成 | 1回あたり概算 |
