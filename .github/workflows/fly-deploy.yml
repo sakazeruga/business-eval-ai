@@ -35,6 +35,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: 必要な secrets が Fly にあるか確かめる（値は見ない）
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          names=$(flyctl secrets list -a business-eval-ai --json | jq -r '.[].Name // .[].name')
+          echo "$names"
+          missing=0
+          for k in ANTHROPIC_API_KEY PERPLEXITY_API_KEY; do
+            echo "$names" | grep -qx "$k" || { echo "::error::Fly に $k がありません"; missing=1; }
+          done
+          exit $missing
       - run: flyctl deploy --remote-only
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
