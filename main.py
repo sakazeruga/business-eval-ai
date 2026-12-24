@@ -341,7 +341,7 @@ MAX_TOKENS = {
     "discover":        4096,
     "pdf_autofill":    4096,
     "store":           6144,
-    "store_training":  12000,
+    "store_training":  20000,  # 9節＋確認問題10問。メニューが多い店で 12000 では途中で切れた
     "research":        6144,
     "competitors":     8192,
     "rival":           8192,
@@ -384,6 +384,9 @@ def get_client() -> AsyncAnthropic:
     return _client
 
 
+TRUNCATED_NOTE = "> ⚠️ 出力が長さの上限に達したため、ここで途切れています。"
+
+
 class EmptyResponse(RuntimeError):
     """本文が空のまま返ってきた"""
 
@@ -404,6 +407,9 @@ async def claude(key: str, model: str, system: str, messages: list, max_tokens: 
                 getattr(r.usage, "cache_read_input_tokens", None), r.stop_reason, schema is not None)
     if not text.strip():
         raise EmptyResponse(f"空の応答が返されました（stop_reason: {r.stop_reason}）")
+    if r.stop_reason == "max_tokens":
+        logger.warning("truncated section=%s model=%s max_tokens=%s", key, model, max_tokens)
+        text += "\n\n" + TRUNCATED_NOTE
     return text
 
 
@@ -1523,6 +1529,9 @@ async def store_training(
     except Exception as e:
         logger.exception("store training failed")
         return JSONResponse(status_code=502, content={"error": f"研修資料の作成に失敗しました: {e}"})
+    if TRUNCATED_NOTE in markdown:
+        warning = (warning + " " if warning else "") + "資料が長すぎて途中で切れました。もう一度作り直すか、メニューを減らしたPDFで試してください。"
+    sources = {u: t for u, t in sources.items() if not is_review_site(u)}
     if sources:
         markdown += "\n\n## 出典（公開情報）\n" + "\n".join(f"- [{t}]({u})" for u, t in sources.items())
     return JSONResponse({
@@ -1531,6 +1540,16 @@ async def store_training(
         "sent": {"store_name": store_name, "area": area, "urls": url_list},
         "warning": warning,
     })
+
+
+REVIEW_SITES = ("tabelog.com", "tripadvisor.", "retty.me", "google.com/maps", "maps.google.",
+                "maps.app.goo.gl", "yelp.")
+
+
+def is_review_site(url: str) -> bool:
+    """口コミサイトの URL か（研修資料の出典に載せない）"""
+    u = url.lower()
+    return any(s in u for s in REVIEW_SITES)
 
 
 @app.post("/autofill")

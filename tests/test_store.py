@@ -35,12 +35,18 @@ async def fake_perplexity(section_key, instructions, input_text):
     sent.append({"key": section_key, "instructions": instructions, "input": input_text})
     if fail_search:
         raise M.SearchError("429")
-    return "- 営業時間 17-23時 (https://tori.example.jp)", {"https://tori.example.jp": "公式"}
+    return "- 営業時間 17-23時 (https://tori.example.jp)", {
+        "https://tori.example.jp": "公式",
+        "https://www.tripadvisor.com/Restaurant_Review-x": "口コミ",
+        "https://tabelog.com/tokyo/A1/": "食べログ"}
+
+
+truncate = False
 
 
 async def fake_text(key, system, content):
     written.append({"key": key, "content": content})
-    return "# とりまる スタッフ研修資料\n## 1. お店の基本"
+    return "# とりまる スタッフ研修資料\n## 1. お店の基本" + ("\n\n" + M.TRUNCATED_NOTE if truncate else "")
 
 
 M.perplexity_agent = fake_perplexity
@@ -62,9 +68,17 @@ check("研修資料にはメモと調査結果を渡す",
       written and isinstance(written[-1]["content"], str)
       and NOTES in written[-1]["content"] and "営業時間" in written[-1]["content"])
 check("出典を末尾に付ける", "https://tori.example.jp" in d.get("markdown", ""), d.get("markdown"))
+check("口コミサイトは出典に載せない", "tripadvisor" not in d.get("markdown", "") and "tabelog" not in d.get("markdown", "")
+      and list(d.get("sources", {})) == ["https://tori.example.jp"], d.get("sources"))
+check("途中で切れていなければ警告なし", not d.get("warning"), d.get("warning"))
+
 check("送った内容を返す", d.get("sent") == {"store_name": "炭火焼鳥 とりまる", "area": "渋谷",
                                            "urls": ["https://tori.example.jp"]}, d.get("sent"))
 check("調査枠を1回消費する", asyncio.run(store.get_int(M._usage_key("research", "t@x.com"))) == 1)
+truncate = True
+r = c.post("/store/training", data=BASE, headers=H)
+check("途中で切れたら警告を返す", "途中で切れました" in (r.json().get("warning") or ""), r.json().get("warning"))
+truncate = False
 
 # PDF はモデルに直接渡し、Perplexity には送らない
 sent.clear()

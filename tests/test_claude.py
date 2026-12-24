@@ -30,11 +30,11 @@ calls: list[dict] = []
 reply = {"text": "本文", "fail_structured": False}
 
 
-def resp(text):
+def resp(text, stop="end_turn"):
     return SimpleNamespace(
         content=[SimpleNamespace(type="thinking", thinking=""), SimpleNamespace(type="text", text=text)],
         usage=SimpleNamespace(input_tokens=10, output_tokens=5, cache_read_input_tokens=0),
-        stop_reason="end_turn")
+        stop_reason=stop)
 
 
 class FakeMessages:
@@ -42,7 +42,7 @@ class FakeMessages:
         calls.append(kw)
         if reply["fail_structured"] and "format" in (kw.get("output_config") or {}):
             raise RuntimeError("structured output not supported")
-        return resp(reply["text"])
+        return resp(reply["text"], reply.get("stop", "end_turn"))
 
 
 M._client = SimpleNamespace(messages=FakeMessages())
@@ -71,6 +71,11 @@ reply["text"] = "  "
 out = asyncio.run(M.call_section("評価して", "vrio"))
 check("空応答は警告文にする", out.startswith("⚠️") and "end_turn" in out, out)
 reply["text"] = "本文"
+
+reply["stop"] = "max_tokens"
+out = asyncio.run(M.call_section("評価して", "vrio"))
+check("上限で切れたら末尾に警告を付ける", out.startswith("本文") and out.endswith(M.TRUNCATED_NOTE), out)
+reply["stop"] = "end_turn"
 
 # --- 構造化出力 ---
 schema = {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"],
